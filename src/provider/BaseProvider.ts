@@ -103,49 +103,96 @@ export default abstract class BaseProvider {
     }
 
 
+    /**
+     * Resolves when the stream is ready for the next write. Keeps the memory of an upload bounded: the disk is
+     * much faster than the provider, so without this the whole file would pile up in the stream's buffer.
+     */
+    private waitForDrain(stream: Writable): Promise<void> {
+        return new Promise((resolve, reject) => {
+            const cleanup = () => {
+                stream.removeListener("drain", onDrain);
+                stream.removeListener("error", onError);
+                stream.removeListener("close", onClose);
+            };
+            const onDrain = () => { cleanup(); resolve(); };
+            const onError = (err: Error) => { cleanup(); reject(err); };
+            const onClose = () => { cleanup(); reject(new Error("Provider stream closed before it accepted the data")); };
+            stream.on("drain", onDrain).on("error", onError).on("close", onClose);
+        });
+    }
+
+    private async writeToRaw(rawWriteStream: Writable, data: Uint8Array, getError: () => Error | undefined): Promise<void> {
+        if (rawWriteStream.destroyed) {
+            throw getError() ?? new Error("Provider stream is closed");
+        }
+        if (!rawWriteStream.write(data)) {
+            await this.waitForDrain(rawWriteStream);
+        }
+    }
+
     private async createWriteStreamWithEncryption(file: IFile): Promise<Writable> {
         const rawWriteStream = await this.createRawWriteStream(file);
         const cipher = this.createCipher(file.iv);
         const writeStreamAwaiter = withResolvers();
 
         let buffer = new MutableBuffer(this.calculateProviderMaxSize());
+        let rawError: Error | undefined;
 
         rawWriteStream.on("finish", () => {
             writeStreamAwaiter.resolve();
         });
 
         rawWriteStream.on("error", (err) => {
-            writeStreamAwaiter.reject(err);
+            rawError = err instanceof Error ? err : new Error(String(err));
+            writeStreamAwaiter.reject(rawError);
             buffer.destroy();
         });
 
+        const getError = () => rawError;
+
         return new Writable({
             write: async (chunk: Buffer, encoding, callback) => {
-                const left = this.calculateProviderMaxSize() - buffer.size;
-                if (chunk.length <= left) {
-                    buffer.write(chunk, encoding);
-                } else {
-                    buffer.write(chunk.subarray(0, left), encoding);
-                    const f = buffer.flush();
-                    const e = cipher.encrypt(f);
-                    rawWriteStream.write(e);
-                    buffer.clear();
-                    buffer.write(chunk.subarray(left), encoding);
+                try {
+                    if (rawError) {
+                        throw rawError;
+                    }
+                    const maxSize = this.calculateProviderMaxSize();
+                    let offset = 0;
+                    // Records on the provider must be exactly `maxSize` plaintext bytes: the reader decrypts
+                    // fixed size records. A single write may be larger than one record, hence the loop.
+                    while (offset < chunk.length) {
+                        const left = maxSize - buffer.size;
+                        if (chunk.length - offset <= left) {
+                            buffer.write(chunk.subarray(offset), encoding);
+                            break;
+                        }
+                        buffer.write(chunk.subarray(offset, offset + left), encoding);
+                        offset += left;
+                        await this.writeToRaw(rawWriteStream, cipher.encrypt(buffer.flush()), getError);
+                    }
+                    callback();
+                } catch (err) {
+                    callback(err instanceof Error ? err : new Error(String(err)));
                 }
-                callback();
             },
             final: async (callback) => {
                 Log.info("[BaseProvider] final() Finalizing upload.");
-                if (buffer.size > 0) {
-                    rawWriteStream.write(cipher.encrypt(buffer.flushAndDestory()));
+                try {
+                    if (buffer.size > 0) {
+                        await this.writeToRaw(rawWriteStream, cipher.encrypt(buffer.flushAndDestory()), getError);
+                    }
+                    rawWriteStream.end();
+                    await writeStreamAwaiter.promise; // we have to wait for rawWriteStream to finish, otherwise client will close connection too early thinking that upload is finished
+                    callback();
+                } catch (err) {
+                    callback(err instanceof Error ? err : new Error(String(err)));
                 }
-                rawWriteStream.end();
-                await writeStreamAwaiter.promise; // we have to wait for rawWriteStream to finish, otherwise client will close connection too early thinking that upload is finished
-                callback();
             },
             destroy: (err, callback) => {
                 Log.info("[BaseProvider] destroy() Destroying write stream (error: " + err + ")");
                 buffer.destroy();
+                // The raw stream must go too, otherwise an upload cancelled by the client keeps sending chunks.
+                rawWriteStream.destroy(err ?? undefined);
                 callback(err);
             }
         });

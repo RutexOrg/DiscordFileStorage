@@ -52,13 +52,13 @@ Create a bot with admin permissions and invite it to your server. If you already
 Copy the link and visit it. Follow the instructions to invite the bot to your server.
 
 ## Setup
-1. Install [NodeJS (Tested on 16)](https://nodejs.org/en/) and [Yarn (Tested on 1.22.10)](https://yarnpkg.com/).
+1. Install [Bun](https://bun.sh/).
 2. Clone this repo.
-3. Navigate to the root of the project and run ``yarn install``.
+3. Navigate to the root of the project and run ``bun install``.
 4. Create a file named ``.env`` in the root of the project. There example file ``env.example``, so you can just copy it and rename to ```.env```. You should fill the file with your data (token, server id). Other settings are optional and documented in the file. \
 __If you dont have opportunity to use .env file, you can set environment variables instead, they should have the same names as in `.env.example` file.__
 
-5. To run the bot, run ``yarn boot``. This will compile the project and start the bot.
+5. To run the bot, run ``bun run boot``. This will compile the project and start the bot.
 
 ## SSL
 Warning! At the moment SSL support **is not complete**. You can use it, but you have to be aware of potential security issues, since TLS_REJECT_UNAUTHORIZED is set to 0 because of some temponary problems with requests. \

@@ -1,5 +1,6 @@
 import nodeFS from 'fs';
 import os from 'os';
+import http from 'http';
 import DiscordFileProvider, { MAX_CHUNK_SIZE } from './provider/DiscordFileProvider.js';
 import axios from './helper/AxiosInstance.js';
 import { IFile, IFilesDesc } from './file/IFile.js';
@@ -9,6 +10,9 @@ import objectHash from "object-hash";
 import { printAndExit } from './helper/utils.js';
 import BaseProvider from './provider/BaseProvider.js';
 import WebdavServer from './webdav/WebdavServer.js';
+import StagingArea from './staging/StagingArea.js';
+import DownloadStaging from './staging/DownloadStaging.js';
+import { StagingOptions } from './staging/types.js';
 import { Readable, Writable } from 'stream';
 import Log from './Log.js';
 
@@ -21,13 +25,22 @@ export interface DICloudAppOptions extends ClientOptions {
 
     saveTimeout: number;
     saveToDisk: boolean;
+
+    /**
+     * Pre-built discord.js client (including the intents). By default a new `Client` is created from the
+     * remaining options. Tests pass a stand-in here, so no real token or guild is needed.
+     */
+    discordClient?: Client;
+
+    /** Settings of the local staging area used by uploads. Defaults: see DEFAULT_STAGING_OPTIONS. */
+    staging?: Partial<StagingOptions>;
 }
 
 /**
  * Main class of the DICloud. Most functions are designed to work with webdav.
  */
 export default class DICloudApp {
-    public static instance: DICloudApp;
+    public static instance: DICloudApp | undefined;
 
     private guildId: string;
     private metaChannelName: string;
@@ -59,11 +72,20 @@ export default class DICloudApp {
 
     private discordClient: Client
     private webdavServer?: WebdavServer;
-    // private app = express();
+    private httpServer?: http.Server;
 
+    /** network -> disk -> provider pipeline for uploads. */
+    private staging: StagingArea;
+    /** Empty placeholder for the symmetric provider -> disk -> network layer. */
+    private downloadStaging: DownloadStaging;
+
+    /** How long `shutdown()` waits for uploads whose client is done but whose provider flush is still running. */
+    private readonly shutdownGraceMs = 10_000;
+
+    private shutdownPromise?: Promise<void>;
 
     constructor(options: DICloudAppOptions, guildId: string) {
-        this.discordClient = new Client(options);
+        this.discordClient = options.discordClient ?? new Client(options);
         if (DICloudApp.instance) {
             throw new Error("DICloud already running");
         }
@@ -87,6 +109,8 @@ export default class DICloudApp {
 
         this.guildId = guildId;
         this.provider = new DiscordFileProvider(this);
+        this.staging = new StagingArea(options.staging, this.provider);
+        this.downloadStaging = new DownloadStaging();
     }
 
     public shouldEncryptFiles(): boolean {
@@ -110,6 +134,10 @@ export default class DICloudApp {
     }
 
     public async waitForReady(): Promise<void> {
+        // The client may already be ready (fast login, stand-in clients): `once` would then wait forever.
+        if (this.discordClient.isReady()) {
+            return;
+        }
         return new Promise((resolve, reject) => {
             this.discordClient.once("ready", resolve as any);
         });
@@ -126,6 +154,9 @@ export default class DICloudApp {
         await this.preload();
         await this.loadFiles();
         Log.info("DICloud initialized, files loaded: ", Object.keys(this.fs.toJSON()).length);
+
+        await this.staging.init();
+        await this.downloadStaging.init();
     }
 
     /**
@@ -302,7 +333,9 @@ export default class DICloudApp {
 
         this.debounceTimeout = setTimeout(() => {
             this.debounceTimeout = undefined;
-            this.saveFiles();
+            // A failed save is reported (and falls back to the local copy inside saveFiles); it must not
+            // become an unhandled rejection that could take the process down.
+            this.saveFiles().catch((err) => Log.error("Saving the metadata failed; will retry with the next change", err));
         }, this.debounceTimeoutTime);
     }
 
@@ -334,12 +367,34 @@ export default class DICloudApp {
         return this.discordClient;
     }
 
+    public getStaging(): StagingArea {
+        return this.staging;
+    }
+
+    public getDownloadStaging(): DownloadStaging {
+        return this.downloadStaging;
+    }
+
+    public setHttpServer(server: http.Server) {
+        this.httpServer = server;
+    }
+
+    public getHttpServer(): http.Server | undefined {
+        return this.httpServer;
+    }
+
+    /** Port the HTTP server is listening on, or undefined when it is not running. */
+    public getHttpPort(): number | undefined {
+        const address = this.httpServer?.address();
+        return typeof address === "object" && address ? address.port : undefined;
+    }
+
     public createWriteStream(file: IFile): Promise<Writable> {
         return this.provider.createRawWriteStream(file);
     }
 
     public createReadStream(file: IFile): Promise<Readable> {
-        return this.provider.createReadStream(file);
+        return this.downloadStaging.openReadStream(file, this.provider);
     }
 
 
@@ -351,15 +406,47 @@ export default class DICloudApp {
         return this.provider.downloadFile(file);
     }
 
-    public async shutdown(saveToDfive: boolean = false): Promise<void> {
+
+    public shutdown(saveToDfive: boolean = false): Promise<void> {
+        this.shutdownPromise ??= this.performShutdown(saveToDfive);
+        return this.shutdownPromise;
+    }
+
+    private async performShutdown(saveToDfive: boolean): Promise<void> {
+        // Stop accepting new requests first, then let uploads that already have all their data finish.
+        if (this.httpServer) {
+            this.closeHttpServer(this.httpServer);
+            this.httpServer = undefined;
+        }
+
         if (this.webdavServer){
             await this.webdavServer.stopAsync();
         }
+        
         clearInterval(this.tickInterval);
         clearInterval(this.debounceTimeout);
+        this.debounceTimeout = undefined;
 
-        await this.saveFiles(false, saveToDfive);
+        await this.staging.stop(this.shutdownGraceMs);
+        await this.downloadStaging.stop();
+        try {
+            await this.saveFiles(false, saveToDfive);
+        } catch (err) {
+            // The save already wrote its fallback copy to the disk; finish the shutdown anyway.
+            Log.error("Metadata was not saved to Discord during shutdown", err);
+        }
         await this.discordClient.destroy();
+        if (DICloudApp.instance === this) {
+            DICloudApp.instance = undefined;
+        }
+    }
+
+    private closeHttpServer(server: http.Server) {
+        server.close();
+        // Node 18.2+: also drop keep-alive and stalled connections, otherwise close() waits forever.
+        if (typeof (server as unknown as { closeAllConnections?: () => void }).closeAllConnections === "function") {
+            (server as unknown as { closeAllConnections: () => void }).closeAllConnections();
+        }
     }
 
 }

@@ -1,20 +1,20 @@
-FROM node:20.9.0
+FROM oven/bun:1
 
 WORKDIR /app
 
-COPY package.json yarn.lock tsconfig.json ./
+COPY package.json bun.lock tsconfig.json ./
 COPY src ./src
 COPY out ./out
 COPY .env ./
 
-RUN yarn install --frozen-lockfile
-RUN yarn build
+RUN bun install --frozen-lockfile
+RUN bun run build
 
 RUN mkdir -p certs
 EXPOSE 3000/tcp
 
 ENV NODE_ENV=production
 
-CMD ["yarn", "start"]
+CMD ["bun", "run", "start"]
 
 VOLUME [ "/app/certs" ]

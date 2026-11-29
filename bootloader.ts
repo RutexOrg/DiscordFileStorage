@@ -2,17 +2,20 @@ import dotenv from "dotenv";
 dotenv.config();
 
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import root from "app-root-path";
-import { GatewayIntentBits } from "discord.js";
+import { Client, GatewayIntentBits } from "discord.js";
 import DICloudApp from "./src/DICloudApp.js";
+import type { StagingOptions } from "./src/staging/types.js";
 import WebdavServer, { ServerOptions } from "./src/webdav/WebdavServer.js";
 import DiscordWebdavFilesystemHandler from "./src/webdav/WebdavFileSystem.js";
+import { registerWebPanel } from "./src/web/WebPanel.js";
 import { getEnv, checkIfFileExists, readFileSyncOrUndefined, ensureStringLength, withResolvers } from "./src/helper/utils.js";
 import Log from "./src/Log.js";
 import { v2 as webdav } from "webdav-server/"
 import express from "express";
-import { IEntry } from "./src/file/VolumeEx";
-import archiver from "archiver";
+
 
 
 process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = 0 as any;
@@ -39,6 +42,13 @@ export interface IBootParams {
     encryptPassword: string;
     saveTimeout: number;
     saveToDisk: boolean;
+
+    /** Upload staging overrides (tests use their own folder and short timings). */
+    stagingDirectory?: string;
+    stagingTtlMs?: number;
+    stagingFlushRetryDelayMs?: number;
+    uploadIdleTimeoutMs?: number;
+    zipConcurrency?: number;
 }
 
 export interface IBootParamsParsed extends IBootParams {
@@ -95,9 +105,24 @@ function bootPrecheck(params: IBootParams): IBootParamsParsed {
 
 
 export async function boot(data: IBootParams): Promise<DICloudApp> {
+    const client = new Client({ intents: [GatewayIntentBits.MessageContent] });
+    return bootWithClient(client, data);
+}
+
+export async function bootWithClient(client: Client, data: IBootParams): Promise<DICloudApp> {
     console.log(`NodeJS version: ${process.version}`);
     console.log("Starting DICloud...");
     const params = bootPrecheck(data);
+
+    const staging = Object.fromEntries(
+        Object.entries({
+            directory: params.stagingDirectory,
+            ttlMs: params.stagingTtlMs,
+            flushRetryDelayMs: params.stagingFlushRetryDelayMs,
+            idleTimeoutMs: params.uploadIdleTimeoutMs,
+        }).filter(([, value]) => value !== undefined),
+    ) as Partial<StagingOptions>;
+
     const app = new DICloudApp({
         intents: [
             GatewayIntentBits.MessageContent,
@@ -110,6 +135,9 @@ export async function boot(data: IBootParams): Promise<DICloudApp> {
 
         saveTimeout: params.saveTimeout,
         saveToDisk: params.saveToDisk,
+
+        discordClient: client,
+        staging,
     }, params.guildId);
 
     Log.info("Logging in...");
@@ -176,163 +204,17 @@ export async function boot(data: IBootParams): Promise<DICloudApp> {
 
 
         const relativePath = "dav";
-        web.use(express.json());
-        web.use(express.urlencoded({ extended: true }));
+        // No body parsers in front of WebDAV: express.json()/urlencoded() consume the request stream, so a
+        // PUT whose body looks like JSON or a form would reach the file system empty or mangled.
         web.use(webdav.extensions.express("/" + relativePath, webdavServer));
 
-        // zip folder download, have to be first, because of the regex and priority of the routes.
-        web.get(/.*\.zip$/, async (req, res) => {
-            const path = req.path.replace(".zip", "");
-            Log.info("[Zip] Requested path:", path);
-
-            if(!app.getFs().existsSync(path)) {
-                res.status(404).send("Not found");
-                return;
-            }
-
-            const zip = archiver("zip");
-
-            const files = app.getFs().getFilesWithPathRecursive(path);
-            for (let [filePath, file] of Object.entries(files)) {
-                // replace file path with relative path, so current relative path is root of the zip
-                filePath = filePath.replace(path, "");
-                zip.append(await app.getProvider().createReadStream(file), { name: filePath });
-            }
-
-            zip.finalize();
-            res.setHeader("Content-Type", "application/zip");
-            zip.pipe(res);
-
-        });
-
-
-        // web file listings
-        web.get("/*", async (req, res) => {
-            const path = req.path;
-            Log.info("Requested path:", path);
-
-            if (!app.getFs().existsSync(path)) {
-                res.status(404).send("Not found");
-                return;
-            }
-            const files = app.getFs().getFilesAndFolders(path);
-
-            const parentPath = path.split('/').slice(0, -1).join('/') || '/';
-
-            const html = `
-<!DOCTYPE html>
-<html>
-    <head>
-        <title>DICloud Files</title>
-        <style>
-            body {
-                font-family: 'Segoe UI', Arial, sans-serif;
-                max-width: 800px;
-                margin: 0 auto;
-                padding: 20px;
-                background-color: #f5f5f5;
-            }
-            h1 {
-                color: #2c3e50;
-                text-align: center;
-                margin-bottom: 30px;
-                padding-bottom: 10px;
-                border-bottom: 2px solid #3498db;
-            }
-            .menu {
-                display: flex;
-                gap: 10px;
-                margin-bottom: 20px;
-                justify-content: center;
-            }
-            .menu-item {
-                padding: 8px 16px;
-                background-color: #3498db;
-                color: white;
-                text-decoration: none;
-                border-radius: 4px;
-            }
-            .menu-item:hover {
-                background-color: #2980b9;
-            }
-            ul {
-                list-style: none;
-                padding: 0;
-            }
-            .file {
-                background-color: white;
-                margin: 10px 0;
-                padding: 12px 20px;
-                border-radius: 5px;
-                box-shadow: 0 2px 5px rgba(0,0,0,0.1);
-                transition: transform 0.2s ease;
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-            }
-            .file:hover {
-                transform: translateX(5px);
-                box-shadow: 0 4px 8px rgba(0,0,0,0.15);
-            }
-            .file a {
-                color: #2980b9;
-                text-decoration: none;
-                font-size: 16px;
-            }
-            .file a:hover {
-                color: #3498db;
-            }
-            .zip-link {
-                color: #27ae60;
-                padding-left: 15px;
-            }
-            .back-button {
-                display: inline-block;
-                padding: 8px 16px;
-                background-color: #3498db;
-                color: white;
-                text-decoration: none;
-                border-radius: 4px;
-                margin-bottom: 20px;
-            }
-            .back-button:hover {
-                background-color: #2980b9;
-            }
-        </style>
-    </head>
-    <body>
-        <div class="menu">
-            <a href="/" class="menu-item">🏠 Home</a>
-            <a href="${parentPath}" class="menu-item">⬅️ Parent Directory</a>
-            <a href="${path}" class="menu-item">🔄 Refresh</a>
-            ${path !== '/' ? `<a href="${path}.zip" class="menu-item">📥 Download Directory</a>` : ''}
-        </div>
-        <h1>DICloud Files</h1>
-        <ul>
-            ${files.map((file: IEntry) => {
-                const currentPath = path === '/' ? '' : path;
-                const filePath = file.file 
-                    ? `/${relativePath}${currentPath}/${file.name}`
-                    : `${currentPath}/${file.name}`;
-                const zipPath = !file.file ? `${currentPath}/${file.name}.zip` : null;
-                return `
-                    <li class="file">
-                        <a href="${filePath}">
-                            ${file.file ? '' : '📁 '}${file.name}
-                        </a>
-                        ${zipPath ? `<a href="${zipPath}" class="zip-link">📥 Download ZIP</a>` : ''}
-                    </li>
-                `;
-            }).join("")}
-        </ul>
-    </body>
-</html>`;
-            res.send(html);
-        });
+        // Web file browser + on-demand ZIP download (moved out of this file).
+        registerWebPanel(app, web, relativePath, params.zipConcurrency);
 
         await new Promise<void>((resolve, reject) => {
-            web.listen(params.webdavPort, () => {
+            const httpServer = web.listen(params.webdavPort, () => {
                 Log.info("WebDAV server started at port", params.webdavPort);
+                app.setHttpServer(httpServer);
                 resolve();
             }).on('error', (err) => {
                 reject(err);
@@ -377,6 +259,10 @@ export async function envBoot() {
     const saveTimeout = getEnv("SAVE_TIMEOUT", "Please set the SAVE_TIMEOUT to your save timeout in ms", "number", 2000) as number;
     const saveToDisk = getEnv("SAVE_TO_DISK", "Please set the SAVE_TO_DISK to true or false to enable saving to disk", "boolean", false) as boolean;
 
+    const stagingDirectory = getEnv("STAGING_DIRECTORY", "Folder for staged upload files", "string", path.join(os.tmpdir(), "dicloud", "staging")) as string;
+    const stagingTtlMs = getEnv("STAGING_TTL_MS", "Staging TTL in ms", "number", 300000) as number;
+    const zipConcurrency = getEnv("ZIP_CONCURRENCY", "Max concurrent streams while building a ZIP", "number", 5) as number;
+
     return await boot({
         token,
         guildId,
@@ -390,6 +276,9 @@ export async function envBoot() {
         encryptPassword,
         saveTimeout,
         saveToDisk,
+        stagingDirectory,
+        stagingTtlMs,
+        zipConcurrency,
         startWebdavServer: true,
     })
 

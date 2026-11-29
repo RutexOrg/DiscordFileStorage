@@ -23,7 +23,12 @@ export default class DiscordFileProvider extends BaseProvider {
         });
     }
 
-    private async uploadChunkToDiscord(buf: MutableBuffer, chunkNumber: number, filesChannel: TextChannel, file: IFile) {
+    /**
+     * Sends one chunk to Discord and remembers it in `file.chunks`.
+     * If the stream was abandoned while the request was in flight (upload cancelled), the message that
+     * nevertheless arrived is queued for deletion instead, so no orphan is left in the channel.
+     */
+    private async uploadChunkToDiscord(buf: MutableBuffer, chunkNumber: number, filesChannel: TextChannel, file: IFile, isAbandoned: () => boolean) {
         Log.info(`[${file.name}] Uploading chunk ${chunkNumber}....`);
         const size = buf.size;
         const message = await filesChannel.send({
@@ -38,10 +43,13 @@ export default class DiscordFileProvider extends BaseProvider {
             ],
         });
 
-        file.chunks.push({
-            id: message.id,
-            size,
-        });
+        const chunk = { id: message.id, size };
+        if (isAbandoned()) {
+            Log.info(`[${file.name}] Chunk ${chunkNumber} arrived after the upload was abandoned, deleting it.`);
+            this.addToDeletionQueue([{ channel: filesChannel.id, message: chunk.id }]);
+            return;
+        }
+        file.chunks.push(chunk);
         Log.info(`[${file.name}] Chunk ${chunkNumber} added.`);
     }
 
@@ -54,45 +62,62 @@ export default class DiscordFileProvider extends BaseProvider {
 
     /**
      * Updates the file size and chunk size.
+     * Errors of the Discord API are passed to the callback (previously a failed send left the stream
+     * waiting forever) and a stream destroyed while a chunk is in flight no longer leaks that chunk.
      */
     public async createRawWriteStream(file: IFile): Promise<Writable> {
         Log.info(".createRawWriteStream() - file: " + file.name);
-        
+
         const channel = this.client.getFilesChannel();
         let chunkId = 1;
         let chunkBuffer = new MutableBuffer();
         let totalFileSize = 0;
+        let abandoned = false;
+        const isAbandoned = () => abandoned;
 
         const uploadStream = new Writable({
             write: async (chunk_: Buffer, encoding: BufferEncoding, callback) => {
-                for (const chunk of splitBufferBy(chunk_, MAX_CHUNK_SIZE)) {  // in case the chunk is too big
-                    if(chunkBuffer.size + chunk.length > MAX_CHUNK_SIZE) {
-                        const left = MAX_CHUNK_SIZE - chunkBuffer.size;
-                        const slice = chunk.slice(0, left);
-                        chunkBuffer.write(slice, encoding);
-                        await this.uploadChunkToDiscord(chunkBuffer, chunkId, channel, file);
-                        chunkBuffer.destroy();
-                        chunkBuffer = new MutableBuffer();
-                        chunkBuffer.write(chunk.slice(left), encoding);
-                        chunkId++;
-                    } else {
-                        chunkBuffer.write(chunk);
+                try {
+                    for (const chunk of splitBufferBy(chunk_, MAX_CHUNK_SIZE)) {  // in case the chunk is too big
+                        if (chunkBuffer.size + chunk.length > MAX_CHUNK_SIZE) {
+                            const left = MAX_CHUNK_SIZE - chunkBuffer.size;
+                            const slice = chunk.slice(0, left);
+                            chunkBuffer.write(slice, encoding);
+                            await this.uploadChunkToDiscord(chunkBuffer, chunkId, channel, file, isAbandoned);
+                            chunkBuffer.destroy();
+                            chunkBuffer = new MutableBuffer();
+                            chunkBuffer.write(chunk.slice(left), encoding);
+                            chunkId++;
+                        } else {
+                            chunkBuffer.write(chunk);
+                        }
+                        totalFileSize += chunk.length;
                     }
-                    totalFileSize += chunk.length;
+                    callback();
+                } catch (err) {
+                    callback(err instanceof Error ? err : new Error(String(err)));
                 }
-                callback();
             },
             final: async (callback) => {
                 Log.info("[DiscordProvider] final() Finalizing upload.");
-                if (chunkBuffer.size > 0) {
-                    await this.uploadChunkToDiscord(chunkBuffer, chunkId, channel, file);
-                    chunkBuffer.destroy();
+                try {
+                    if (chunkBuffer.size > 0) {
+                        await this.uploadChunkToDiscord(chunkBuffer, chunkId, channel, file, isAbandoned);
+                        chunkBuffer.destroy();
+                    }
+                    file.size = totalFileSize;
+                    callback();
+                } catch (err) {
+                    callback(err instanceof Error ? err : new Error(String(err)));
                 }
-                file.size = totalFileSize;
-                callback();
+            },
+            destroy: (err, callback) => {
+                abandoned = true;
+                chunkBuffer.destroy();
+                callback(err);
             }
         });
-    
+
         return uploadStream;
     }
 

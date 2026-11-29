@@ -1,84 +1,72 @@
-import dotenv from 'dotenv';
+import dotenv from "dotenv";
 dotenv.config();
 
-import * as uvu from 'uvu';
-import * as assert from 'uvu/assert';
+import * as assert from "uvu/assert";
 
-import { envBoot } from "../bootloader"
-import DICloudApp from '../src/DICloudApp';
+import { boot, bootWithClient, envBoot } from "../bootloader.js";
+import DICloudApp from "../src/DICloudApp.js";
+import { createFakeDiscordClient } from "../src/testing/FakeDiscordClient.js";
+import type { FakeDiscord } from "../src/testing/FakeDiscord.js";
+import { DEFAULT_BOOT_PARAMS, tempDir, test, uncaughtExceptions, unhandledRejections } from "./_helpers.js";
 
-const test = uvu.test;
+/**
+ * Provider round trips through the whole app (DICloudApp.uploadFile / downloadFile).
+ * Runs against the fake Discord (src/testing), so no credentials are needed; set USE_REAL_DISCORD=1 with
+ * TOKEN / GUILD_ID in .env to run the same checks against a real guild.
+ */
 
 let app: DICloudApp;
+let discord: FakeDiscord | undefined;
 let encryptionOffset = 0;
 
-async function sleep(ms: number) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-
-test('server boot', async () => {
-    app = await envBoot();
+test("server boot", async () => {
+    if (process.env["USE_REAL_DISCORD"] === "1") {
+        app = await envBoot();
+    } else {
+        const handle = createFakeDiscordClient();
+        discord = handle.discord;
+        app = await bootWithClient(handle.client, { ...DEFAULT_BOOT_PARAMS, startWebdavServer: false, stagingDirectory: tempDir("dicloud-raw-") });
+    }
 
     if (app.shouldEncryptFiles()) {
-        encryptionOffset = 16 // hardcoded for now, TODO: get later
+        encryptionOffset = 16; // AES-GCM tag per chunk
     }
 
     assert.ok(app);
 });
 
-
 test("create and read small file", async () => {
-    const data = {
-        name: "test-small.txt",
-        content: "Hello, World!",
-        size: 0
-    }
-    data.size = Buffer.byteLength(data.content);
-
-    const buffer = Buffer.from(data.content);
-    const uploadedFile = await app.uploadFile(buffer, data.name);
-    assert.is(uploadedFile.size - encryptionOffset, data.size);
-
-    const downloadedBuffer = await app.downloadFile(uploadedFile);
-    assert.is(downloadedBuffer.toString(), data.content);
+    const content = "Hello, World!";
+    const uploadedFile = await app.uploadFile(Buffer.from(content), "test-small.txt");
+    assert.is(uploadedFile.size - encryptionOffset, Buffer.byteLength(content));
+    assert.is((await app.downloadFile(uploadedFile)).toString(), content);
 });
 
 test("create and read big", async () => {
-    const fileSize = 15_000_000; // 15MB
+    const fileSize = 15_000_000; // 15 MB, two chunks
+    const content = Buffer.alloc(fileSize, 0).toString();
 
-    const data = {
-        name: "test-big.txt",
-        content: Buffer.alloc(fileSize, 0).toString(),
-        size: 0
-    }
-    data.size = Buffer.byteLength(data.content);
-
-    const buffer = Buffer.from(data.content);
-    const uploadedFile = await app.uploadFile(buffer, data.name);
-    assert.is(uploadedFile.size - (encryptionOffset * uploadedFile.chunks.length), data.size);
-
-    const downloadedBuffer = await app.downloadFile(uploadedFile);
-    assert.is(downloadedBuffer.toString(), data.content);
+    const uploadedFile = await app.uploadFile(Buffer.from(content), "test-big.txt");
+    assert.is(uploadedFile.size - (encryptionOffset * uploadedFile.chunks.length), Buffer.byteLength(content));
+    assert.is(uploadedFile.chunks.length, 2);
+    assert.is((await app.downloadFile(uploadedFile)).toString(), content);
 });
 
 test("create and read empty file", async () => {
-    const data = {
-        name: "empty.txt",
-        content: "",
-        size: 0
-    }
-    data.size = Buffer.byteLength(data.content);
-
-    const buffer = Buffer.from(data.content);
-    const uploadedFile = await app.uploadFile(buffer, data.name);
+    const uploadedFile = await app.uploadFile(Buffer.from(""), "empty.txt");
     assert.is(uploadedFile.size, 0);
-
-    const downloadedBuffer = await app.downloadFile(uploadedFile);
-    assert.is(downloadedBuffer.toString(), data.content);
-
+    assert.is((await app.downloadFile(uploadedFile)).toString(), "");
 });
 
+test("shutdown", async () => {
+    await app.shutdown();
+    await discord?.stop(); // the fake's attachment server keeps the process alive otherwise
+    assert.is(DICloudApp.instance, undefined);
+});
 
+test("no unhandled rejections or uncaught exceptions in the raw suite", () => {
+    assert.equal(unhandledRejections, []);
+    assert.equal(uncaughtExceptions, []);
+});
 
 test.run();

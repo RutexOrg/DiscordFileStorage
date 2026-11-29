@@ -1,16 +1,19 @@
 import { Readable, Writable } from "stream";
 import { ResourceType, v2, Errors } from "webdav-server";
-import { LocalLockManager, LocalPropertyManager, Resource } from "webdav-server/lib/index.v2.js";
+import { LocalLockManager, LocalPropertyManager } from "webdav-server/lib/index.v2.js";
+import type { IncomingMessage, ServerResponse } from "http";
 
 
 import mime from "mime-types";
 import path from "path";
-import { createVFile } from "../file/IFile";
+import { createVFile, IChunkInfo, IFile } from "../file/IFile";
 
 import DICloudApp from "../DICloudApp.js";
 import VolumeEx from "../file/VolumeEx.js";
 import Log from "../Log.js";
 import { ENCRYPTION_OVERHEAD } from "../provider/DiscordFileProvider";
+import { UploadAbortedError } from "../staging/types.js";
+import type StagedUpload from "../staging/StagedUpload.js";
 
 
 class VirtualDiscordFileSystemSerializer implements v2.FileSystemSerializer {
@@ -22,7 +25,7 @@ class VirtualDiscordFileSystemSerializer implements v2.FileSystemSerializer {
 export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     private client: DICloudApp;
     private fs: VolumeEx;
-    
+
     private locks: Map<string, LocalLockManager> = new Map();
     private properties: Map<string, LocalPropertyManager> = new Map();
 
@@ -64,19 +67,106 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
     /**
      * Returns the mime type of the file according to the file extension. (Not by the file content)
-     * @param filename 
-     * @returns 
+     * @param filename
+     * @returns
      */
     private getMimeType(rPath: string): string {
         return mime.lookup(path.parse(rPath).base) || "application/octet-stream";
     }
 
-    // private valiatePath(path: v2.Path, callback: v2.ReturnCallback<v2.Resource>): void {
-    //     if (!this.fs.existsSync(path.toString())) {
-    //         return callback(Errors.ResourceNotFound);
-    //     }
-    // }
+    /* ----------------------------------------------------------------------------------------- */
+    /* Upload pipeline (network -> disk -> provider)                                             */
+    /* ----------------------------------------------------------------------------------------- */
 
+    private queueChunksForDeletion(chunks: IChunkInfo[]) {
+        if (chunks.length === 0) {
+            return;
+        }
+        this.client.getProvider().addToDeletionQueue(chunks.map(chunk => ({
+            channel: this.client.getFilesChannel().id,
+            message: chunk.id
+        })));
+    }
+
+    /** The provider has the file: publish it, replacing whatever the path held before. */
+    private commitUpload(session: StagedUpload, previous: IFile) {
+        const filePath = session.targetPath;
+        if (!this.fs.pathExists(filePath) || !this.fs.statSync(filePath).isFile()) {
+            // Deleted (or turned into a folder) while the upload was running: the data must not come back.
+            Log.info(".commitUpload", "Target is gone, discarding uploaded chunks: " + filePath);
+            this.queueChunksForDeletion(session.file.chunks);
+            return;
+        }
+
+        // The chunks of the content being replaced are only deleted now, when the new content is complete.
+        // A cancelled or failed overwrite therefore leaves the previous file intact.
+        this.queueChunksForDeletion(this.fs.getFile(filePath).chunks);
+
+        const file = session.file;
+        file.name = path.parse(filePath).base;
+        file.created = previous.created ?? file.created;
+        file.modified = new Date();
+        this.fs.setFile(filePath, file);
+        this.client.markForUpload();
+        Log.info(".commitUpload", "Committed " + filePath + " (" + file.chunks.length + " chunks, " + file.size + " bytes)");
+    }
+
+    /** The upload will never be committed: remove the placeholder, keep the previous content. */
+    private rollbackUpload(session: StagedUpload, entryCreatedByUpload: boolean) {
+        const filePath = session.targetPath;
+        if (!entryCreatedByUpload) {
+            return; // an overwrite never touched the previous entry, so there is nothing to restore
+        }
+        Log.info(".rollbackUpload", "Removing placeholder entry: " + filePath);
+        this.fs.rmSync(filePath, { force: true });
+        this.cleanupLocksAndProperties(new v2.Path(filePath));
+        this.client.markForUpload();
+    }
+
+    /**
+     * Lets an upload error surface as the most fitting HTTP status (a full disk is 507, not 500).
+     * webdav-server picks the status by the identity of its shared error objects, so an upload cancelled
+     * because its target was deleted is reported as 404 and one replaced by a newer upload as 409.
+     */
+    private mapWriteError(error: Error): Error {
+        if ((error as NodeJS.ErrnoException).code === "ENOSPC") {
+            return Errors.InsufficientStorage;
+        }
+        if (error instanceof UploadAbortedError) {
+            Log.info(".openWriteStream", "Upload cancelled while the client was sending: " + error.message);
+            return error.kind === "superseded" ? Errors.ResourceAlreadyExists : Errors.ResourceNotFound;
+        }
+        return error;
+    }
+
+    /**
+     * webdav-server only pipes the request body into our stream. When the client goes away it neither ends
+     * nor destroys that stream, so the disconnect is detected here and the upload is cancelled.
+     */
+    private watchRequest(session: StagedUpload, ctx: v2.OpenWriteStreamInfo, writer: Writable) {
+        const request = (ctx.context as unknown as { request?: IncomingMessage }).request;
+        if (!request || typeof request.once !== "function") {
+            return;
+        }
+
+        const onAborted = () => session.abort(new UploadAbortedError("Client aborted the request: " + session.targetPath));
+        const onError = (err: Error) => session.abort(new UploadAbortedError("Request stream failed: " + err.message));
+        const onClose = () => {
+            if (!request.complete) {
+                session.abort(new UploadAbortedError("Client closed the connection before the body was complete: " + session.targetPath));
+            }
+        };
+        request.once("aborted", onAborted);
+        request.once("error", onError);
+        request.once("close", onClose);
+        writer.once("close", () => {
+            request.removeListener("aborted", onAborted);
+            request.removeListener("error", onError);
+            request.removeListener("close", onClose);
+        });
+    }
+
+    /* ----------------------------------------------------------------------------------------- */
 
     protected _size(path: v2.Path, ctx: v2.SizeInfo, callback: v2.ReturnCallback<number>): void {
         Log.info(".size", path.toString(), getContext(ctx));
@@ -84,6 +174,13 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         const stat = this.fs.statSync(path.toString());
 
         if (stat.isFile()) {
+            // While an upload is running the entry still holds the previous content. Report the size the file
+            // is going to have, so the client does not see an intermediate state.
+            const live = this.client.getStaging().getLive(path.toString());
+            if (live && live.visibleSize !== null) {
+                return callback(undefined, live.visibleSize);
+            }
+
             const file = this.fs.getFile(path.toString());
 
             if(file.encrypted){
@@ -155,66 +252,136 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
     // called on file download.
     async _openReadStream(path: v2.Path, ctx: v2.OpenReadStreamInfo, callback: v2.ReturnCallback<Readable>): Promise<void> {
-        Log.info(".openReadStream (path, estimatedSize, ctx)", path.toString(), ctx.estimatedSize, getContext(ctx));
+        const filePath = path.toString();
+        Log.info(".openReadStream (path, estimatedSize, ctx)", filePath, ctx.estimatedSize, getContext(ctx));
 
-        const stat = this.fs.statSync(path.toString());
+        try {
+            const response = (ctx.context as unknown as { response?: ServerResponse }).response;
 
-        if (!stat.isFile()){
-            return callback(Errors.ResourceNotFound);
+            // While the provider flush is still running the complete file already sits in the staging folder:
+            // serve it from there instead of making the client wait for Discord. The staged file is only a
+            // prefix while the body is still arriving, so it is used once the upload is sealed — and only
+            // when the size `_size` reported (webdav-server already put it into Content-Length) is final.
+            const live = this.client.getStaging().getLive(filePath);
+            if (live) {
+                const complete = live.sealed || (live.declaredSize !== null && await live.waitUntilSealed());
+                if (complete && !live.isTerminal && live.finalSize !== null && this.client.getStaging().getLive(filePath) === live) {
+                    if (response?.destroyed) {
+                        Log.info(".openReadStream", "Client is gone, not opening a stream: " + filePath);
+                        return callback(new Error("Client disconnected"));
+                    }
+                    if (!this.fs.pathExists(filePath) || !this.fs.statSync(filePath).isFile()) {
+                        return callback(Errors.ResourceNotFound);
+                    }
+                    try {
+                        const stream = await live.createCompleteReadStream();
+                        // webdav-server pipes the stream into the response but does not destroy it when the
+                        // client goes away: close the local handle together with the response.
+                        response?.once("close", () => stream.destroy());
+                        Log.info(".openReadStream", "Serving the staged copy: " + filePath);
+                        return callback(undefined, stream);
+                    } catch (err) {
+                        // The commit won the race and removed the staged file: the provider has it by now.
+                        Log.info(".openReadStream", "Staged copy is gone, falling back to the provider: " + filePath);
+                    }
+                }
+            }
+
+            // Otherwise (no live upload, or it ended before the copy was complete) wait for the upload to
+            // settle instead of serving half of a file. Downloads themselves stay direct (see DownloadStaging).
+            await this.client.getStaging().whenSettled(filePath);
+            await this.client.getDownloadStaging().whenSettled(filePath);
+
+            if (response?.destroyed) {
+                Log.info(".openReadStream", "Client is gone, not opening a stream: " + filePath);
+                return callback(new Error("Client disconnected"));
+            }
+
+            if (!this.fs.pathExists(filePath)) {
+                return callback(Errors.ResourceNotFound);
+            }
+            const stat = this.fs.statSync(filePath);
+            if (!stat.isFile()) {
+                return callback(Errors.ResourceNotFound);
+            }
+
+            const file = this.fs.getFile(filePath);
+            if (file.size == 0 || file.chunks.length == 0) {
+                Log.info(".openReadStream", "File has no chunks: " + filePath);
+                return callback(undefined, Readable.from([]));
+            }
+
+            Log.info(".openReadStream, creating read stream: ", file);
+            const readStream = await this.client.createReadStream(file);
+            Log.info(".openReadStream", "Stream opened: " + filePath);
+            return callback(undefined, readStream);
+        } catch (err) {
+            Log.error(".openReadStream", "Failed to open read stream for " + filePath, err);
+            return callback(err instanceof Error ? err : new Error(String(err)));
         }
-
-        const file = this.fs.getFile(path.toString())
-        if (file.size == 0 || file.chunks.length == 0) {
-            Log.info(".openReadStream", "File has no chunks: " + path.toString());
-            return callback(undefined, Readable.from([]));
-        }
-
-        Log.info(".openReadStream, creating read stream: ", file);
-        const readStream = await this.client.getProvider().createReadStream(file)
-        Log.info(".openReadStream", "Stream opened: " + path.toString());
-        return callback(undefined, readStream);
     }
 
 
+    /**
+     * PUT. The body is written to the local staging area and the request ends as soon as the last byte is on
+     * disk; the provider upload runs in the background from that file (see src/staging). The file system entry
+     * is only touched when the provider has the complete file, so a failed or cancelled upload never leaves
+     * a half-written file behind.
+     */
     async _openWriteStream(path: v2.Path, ctx: v2.OpenWriteStreamInfo, callback: v2.ReturnCallback<Writable>): Promise<void> {
         const { targetSource, estimatedSize, mode } = ctx;
+        const filePath = path.toString();
         Log.info(".openWriteStream", targetSource, estimatedSize, mode);
 
-        const stat = this.fs.statSync(path.toString());
+        let session: StagedUpload;
+        try {
+            const stat = this.fs.statSync(filePath);
+            if (!stat.isFile()) {
+                return callback(Errors.InvalidOperation);
+            }
 
-        if (!stat.isFile()) {
-            return callback(Errors.InvalidOperation);
+            const staging = this.client.getStaging();
+            // A second upload of the same path supersedes the first one. Its rollback may remove the placeholder
+            // entry it created, so the entry is checked again right after.
+            await staging.supersede(filePath);
+
+            let entryCreatedByUpload = mode === "mustCreate";
+            if (!this.fs.pathExists(filePath)) {
+                this.fs.setFile(filePath, createVFile(path.fileName(), 0, this.client.shouldEncryptFiles()));
+                entryCreatedByUpload = true;
+                this.client.markForUpload();
+            }
+            const previous = this.fs.getFile(filePath);
+
+            session = await staging.startUpload({
+                targetPath: filePath,
+                declaredSize: estimatedSize > 0 ? estimatedSize : null,
+                file: createVFile(path.fileName(), 0, this.client.shouldEncryptFiles()),
+                mapError: (error) => this.mapWriteError(error),
+                hooks: {
+                    onCommit: (s) => this.commitUpload(s, previous),
+                    onRollback: (s) => this.rollbackUpload(s, entryCreatedByUpload),
+                    onDiscardChunks: (chunks) => this.queueChunksForDeletion(chunks),
+                },
+            });
+        } catch (err) {
+            Log.error(".openWriteStream", "Failed to start upload of " + filePath, err);
+            return callback(err instanceof Error ? err : new Error(String(err)));
         }
 
-        const file = this.fs.getFile(path.toString());
+        const writer = session.createWriter();
+        this.watchRequest(session, ctx, writer);
 
-        // overwrite file
-        this.client.getProvider().addToDeletionQueue(file.chunks.map(chunk => ({
-            channel: this.client.getFilesChannel().id,
-            message: chunk.id
-        })));
-        
-        file.chunks = [];
-        file.modified = new Date();
-        this.fs.setFile(path.toString(), file);
-        this.client.markForUpload();
-
-
-        const writeStream = await this.client.getProvider().createWriteStream(file);
-
-        writeStream.on("finish", () => {
-            Log.info(".openWriteStream", "Stream finished: " + path.toString());
-            this.fs.setFile(path.toString(), file);
-            this.client.markForUpload();
+        writer.on("finish", () => {
+            Log.info(".openWriteStream", "Body received: " + filePath + " | " + session.toDebugString());
         });
 
-        writeStream.on("error", (err) => {
-            Log.info(".openWriteStream", "Stream error: " + path.toString() + " | " + err);
-            this.fs.rmSync(path.toString(), { recursive: true });
+        writer.on("error", (err) => {
+            Log.info(".openWriteStream", "Stream error: " + filePath + " | " + err);
         });
-        Log.info(".openWriteStream", "Stream opened: " + path.toString());
+        Log.info(".openWriteStream", "Stream opened: " + filePath);
 
-        return callback(undefined, writeStream);
+        return callback(undefined, writer);
     }
 
 
@@ -248,6 +415,9 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         this.fs.rmSync(path.toString(), { recursive: true });
         this.client.markForUpload();
 
+        // Uploads of the deleted file (or of anything below the deleted folder) must not come back to life.
+        this.client.getStaging().abortTree(path.toString(), new UploadAbortedError("Deleted while uploading: " + path.toString(), "removed"));
+
         for (const fileToDelete of filesToDelete) {
             this.cleanupLocksAndProperties(new v2.Path(fileToDelete));
         }
@@ -259,46 +429,75 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
     /**
      * Copies a file from pathFrom to pathTo. Automatically marks the client as dirty and updates the file system.
-     * @param pathFrom 
-     * @param pathTo 
-     * @returns 
+     * Resolves to false when the copy could not be started or failed, in which case the partial target is removed.
+     * @param pathFrom
+     * @param pathTo
+     * @returns
      */
     private copyFile(pathFrom: v2.Path, pathTo: v2.Path): Promise<boolean> {
-        return new Promise(async (resolve, reject) => {
-            if (!this.fs.existsSync(pathFrom.toString()) || pathFrom.toString() == pathTo.toString()) {
-                return resolve(false);
-            }
+        return new Promise(async (resolve) => {
+            const from = pathFrom.toString();
+            const to = pathTo.toString();
+            const newFile = createVFile(pathTo.fileName(), 0, false);
 
-            this.fs.mkdirSync(path.parse(pathTo.toString()).dir, { recursive: true });
+            const fail = (reason: string, err?: unknown) => {
+                Log.info(".copy", reason + ": " + to, err ?? "");
+                this.queueChunksForDeletion(newFile.chunks);
+                if (this.fs.pathExists(to) && this.fs.getFile(to).chunks.length === 0) {
+                    this.fs.rmSync(to, { force: true });
+                }
+                resolve(false);
+            };
 
-            const oldFile = this.fs.getFile(pathFrom.toString());
-            const newFile = createVFile(pathTo.fileName(), oldFile.size, oldFile.encrypted);
-
-            const readStream = await this.client.getProvider().createReadStream(oldFile);
-            const writeStream = await this.client.getProvider().createWriteStream(newFile);
-
-            writeStream.on("error", (err) => {
-                Log.info(".copy", "Stream error: " + pathTo.toString() + " | " + err);
-                return reject(false);
-            });
-
-            writeStream.on("finish", () => {
-                Log.info(".copy", "Stream finished: " + pathTo.toString());
-                this.fs.setFile(pathTo.toString(), newFile);
-                
-                this.locks.set(pathTo.toString(), new LocalLockManager());
-                const oldProps = this.properties.get(pathFrom.toString());
-                if (oldProps) {
-                    this.properties.set(pathTo.toString(), oldProps);
+            try {
+                if (!this.fs.existsSync(from) || from == to) {
+                    return resolve(false);
                 }
 
-                
-                this.client.markForUpload();
-                
-                return resolve(true);
-            });
+                // The source may still be on its way to the provider.
+                await this.client.getStaging().whenSettled(from);
+                if (!this.fs.pathExists(from)) {
+                    return resolve(false);
+                }
 
-            readStream.pipe(writeStream);
+                this.fs.mkdirSync(path.parse(to).dir, { recursive: true });
+
+                const oldFile = this.fs.getFile(from);
+                newFile.encrypted = oldFile.encrypted;
+                newFile.size = oldFile.size;
+
+                const readStream = await this.client.getProvider().createReadStream(oldFile);
+                const writeStream = await this.client.getProvider().createWriteStream(newFile);
+
+                writeStream.on("error", (err) => {
+                    fail("Stream error", err);
+                });
+
+                readStream.on("error", (err) => {
+                    fail("Stream error (read)", err);
+                    writeStream.destroy();
+                });
+
+                writeStream.on("finish", () => {
+                    Log.info(".copy", "Stream finished: " + to);
+                    this.fs.setFile(to, newFile);
+
+                    this.locks.set(to, new LocalLockManager());
+                    const oldProps = this.properties.get(from);
+                    if (oldProps) {
+                        this.properties.set(to, oldProps);
+                    }
+
+
+                    this.client.markForUpload();
+
+                    return resolve(true);
+                });
+
+                readStream.pipe(writeStream);
+            } catch (err) {
+                fail("Failed to copy", err);
+            }
         });
     }
 
@@ -335,32 +534,46 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     }
 
     async _move(pathFrom: v2.Path, pathTo: v2.Path, ctx: v2.MoveInfo, callback: v2.ReturnCallback<boolean>): Promise<void> {
-        Log.info(".move", pathFrom.toString(), pathTo.toString(), getContext(ctx));
+        const from = pathFrom.toString();
+        const to = pathTo.toString();
+        Log.info(".move", from, to, getContext(ctx));
 
-        const sourceExists = this.fs.existsSync(pathFrom.toString());
-        const targetExists = this.fs.existsSync(pathTo.toString());
+        if (ctx.overwrite) {
+            // Uploads of the file being replaced must stop before anything is removed, otherwise one of them
+            // could commit afterwards and bring the old content back.
+            this.client.getStaging().abortTree(to, new UploadAbortedError("Replaced by a move from " + from, "superseded"));
+        }
+
+        const sourceExists = this.fs.existsSync(from);
+        const targetExists = this.fs.existsSync(to);
 
         if (!sourceExists || (targetExists && !ctx.overwrite)) {
             return callback(Errors.InvalidOperation);
         }
 
-        
+
         if(ctx.overwrite && targetExists){
-            const targetStat = this.fs.statSync(pathTo.toString());
+            const targetStat = this.fs.statSync(to);
             if(targetStat.isFile()){
-                this.fs.rmSync(pathTo.toString(), { force: true });
+                // The replaced content is not referenced anymore: delete its chunks as well.
+                this.queueChunksForDeletion(this.fs.getFile(to).chunks);
+                this.fs.rmSync(to, { force: true });
             } else {
                 return callback(Errors.InvalidOperation);
             }
         }
-        
-        this.fs.renameSync(pathFrom.toString(), pathTo.toString());
+
+        // Uploads still running for the source (or for anything below it) follow the file to its new path,
+        // so the commit lands on the file the user sees.
+        this.client.getStaging().retargetTree(from, to);
+
+        this.fs.renameSync(from, to);
         this.client.markForUpload();
 
-        this.locks.set(pathTo.toString(), new LocalLockManager());
-        const oldProps = this.properties.get(pathFrom.toString());
+        this.locks.set(to, new LocalLockManager());
+        const oldProps = this.properties.get(from);
         if (oldProps) {
-            this.properties.set(pathTo.toString(), oldProps);
+            this.properties.set(to, oldProps);
         }
         this.cleanupLocksAndProperties(pathFrom);
 
@@ -388,6 +601,8 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         }
         this.cleanupLocksAndProperties(pathFrom);
 
+        // An upload that is still running for this path keeps going under the new name.
+        this.client.getStaging().retargetTree(oldPath, newPath);
 
         this.fs.renameSync(oldPath, newPath);
         this.client.markForUpload();
@@ -400,6 +615,11 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
         if (this.fs.statSync(path.toString()).isDirectory()) {
             return callback(undefined, new Date().getTime());
+        }
+
+        const live = this.client.getStaging().getLive(path.toString());
+        if (live) {
+            return callback(undefined, live.createdAt);
         }
 
         const file = this.fs.getFile(path.toString());
@@ -425,6 +645,13 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
         if (stat.isDirectory()) {
             return callback(undefined, "0");
+        }
+
+        // While an upload is running the content is about to change: a unique tag per upload forces clients
+        // to refetch instead of trusting a cached copy of the previous content.
+        const live = this.client.getStaging().getLive(path.toString());
+        if (live) {
+            return callback(undefined, "upload-" + live.id);
         }
 
         return callback(undefined, this.fs.getFile(path.toString()).modified.getTime().toString());

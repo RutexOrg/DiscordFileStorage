@@ -2,7 +2,8 @@ node_modules/
 out/
 .*env*
 certs/
-yarn-error.log
+# bun
+bun.lockb
 logs/
 
 .local

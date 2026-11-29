@@ -19,15 +19,14 @@
     "webdav-server": "^2.6.2"
   },
   "engines": {
-    "node": ">=16",
-    "yarn": ">=1.22.0"
+    "bun": ">=1.0.0"
   },
   "scripts": {
-    "start": "node --no-warnings out/bootloader.js",
-    "boot": "tsc -p tsconfig.json && node --no-warnings out/bootloader.js",
+    "start": "bun --no-warnings out/bootloader.js",
+    "boot": "tsc -p tsconfig.json && bun --no-warnings out/bootloader.js",
     "build": "tsc -p tsconfig.json",
-    "test": "yarn build && node --no-warnings out/tests/raw.spec.js",
-    "del": "del /s /q out"
+    "test": "bun run build && bun --no-warnings out/tests/raw.spec.js",
+    "del": "rm -rf out"
   },
   "devDependencies": {
     "@types/archiver": "^6.0.3",
@@ -37,7 +36,6 @@
     "@types/object-hash": "^3.0.3",
     "@types/ungap__structured-clone": "^0.3.0",
     "typescript": "^5.0.4",
-    "uvu": "^0.5.6",
-    "yarn-upgrade-all": "^0.7.2"
+    "uvu": "^0.5.6"
   }
 }
