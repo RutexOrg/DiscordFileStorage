@@ -177,7 +177,7 @@ function buildListingHtml(requestedPath: string, parentPath: string, files: IEnt
                     const zipPath = !file.file ? `${currentPath}/${file.name}.zip` : null;
                     return `
             <li class="file">
-                <a href="${escapeHtml(filePath)}">${file.file ? "" : "dir "}${escapeHtml(file.name)}</a>
+                <a href="${escapeHtml(filePath)}">${escapeHtml(file.name)}</a>
                 ${zipPath ? `<a href="${escapeHtml(zipPath)}" class="zip-link">zip</a>` : ""}
             </li>`;
                 })
