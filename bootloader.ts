@@ -7,10 +7,12 @@ import type { StagingOptions } from "./src/staging/types.js";
 import WebdavServer, { ServerOptions } from "./src/webdav/WebdavServer.js";
 import DiscordWebdavFilesystemHandler from "./src/webdav/WebdavFileSystem.js";
 import { registerWebPanel } from "./src/web/WebPanel.js";
-import { getEnv, checkIfFileExists, readFileSyncOrUndefined, withResolvers } from "./src/helper/utils.js";
+import { getEnv, checkIfFileExists, readFileSyncOrUndefined } from "./src/helper/utils.js";
 import Log from "./src/Log.js";
 import { v2 as webdav } from "webdav-server/"
 import express from "express";
+import https from "node:https";
+import type { Server as HttpServer } from "node:http";
 
 
 
@@ -141,18 +143,22 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
             rootFileSystem: new DiscordWebdavFilesystemHandler(app),
         }
 
+        let tlsOptions: https.ServerOptions | undefined;
         if (params.enableHttps) {
-            Log.info("Detected ENABLE_HTTPS env variable. Starting webdav server with https enabled.");
+            Log.info("Detected ENABLE_HTTPS env variable. Starting web server with https enabled.");
 
             // generate self-signed certificate: openssl req -x509 -newkey rsa:4096 -keyout privkey.pem -out cert.pem -days 365 -nodes
             checkIfFileExists(path.join(process.cwd(), "certs", "privkey.pem"), false, "Please set ssl ./certs/privKey.pem or generate a self-signed certificate");
             checkIfFileExists(path.join(process.cwd(), "certs", "cert.pem"), false, "Please set ssl ./certs/cert.pem or generate a self-signed certificate");
             checkIfFileExists(path.join(process.cwd(), "certs", "chain.pem"), true, "If you have chain file, please set ssl ./certs/chain.pem or generate a self-signed certificate");
 
-            serverLaunchOptions.https = {
+            tlsOptions = {
                 key: readFileSyncOrUndefined(path.join(process.cwd(), "certs", "privkey.pem")),
                 cert: readFileSyncOrUndefined(path.join(process.cwd(), "certs", "cert.pem")),
-                ca: readFileSyncOrUndefined(path.join(process.cwd(), "certs", "chain.pem")),
+            };
+            const chain = readFileSyncOrUndefined(path.join(process.cwd(), "certs", "chain.pem"));
+            if (chain && chain.length > 0) {
+                tlsOptions.ca = chain;
             }
         }
 
@@ -201,13 +207,25 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         registerWebPanel(app, web, relativePath, params.zipConcurrency);
 
         await new Promise<void>((resolve, reject) => {
-            const httpServer = web.listen(params.webdavPort, () => {
-                Log.info("WebDAV server started at port", params.webdavPort);
-                app.setHttpServer(httpServer);
-                resolve();
-            }).on('error', (err) => {
-                reject(err);
-            });
+            let httpServer: HttpServer;
+            if (tlsOptions) {
+                httpServer = https.createServer(tlsOptions, web) as HttpServer;
+                httpServer.listen(params.webdavPort, () => {
+                    Log.info("WebDAV server started at port", params.webdavPort);
+                    app.setHttpServer(httpServer);
+                    resolve();
+                }).on("error", (err: Error) => {
+                    reject(err);
+                });
+            } else {
+                httpServer = web.listen(params.webdavPort, () => {
+                    Log.info("WebDAV server started at port", params.webdavPort);
+                    app.setHttpServer(httpServer);
+                    resolve();
+                }).on("error", (err: Error) => {
+                    reject(err);
+                }) as HttpServer;
+            }
         });
 
         // debug logging for requests and responses
