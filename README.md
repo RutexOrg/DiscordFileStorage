@@ -66,10 +66,8 @@ Other useful commands (all run with Bun):
 - ``bun run test`` (or ``bun test``) – run the test suites with Bun's built-in runner.
 - ``bun run test:raw`` / ``test:http`` / ``test:staging`` – run a single suite.
 
-## SSL
-Warning! At the moment SSL support **is not complete**. You can use it, but you have to be aware of potential security issues, since TLS_REJECT_UNAUTHORIZED is set to 0 because of some temponary problems with requests. \
-If you want to use SSL, you have to generate a certificate. You can use [this](https://www.sslforfree.com/) service or [this](https://letsencrypt.org/) one. You can also use your own certificate. 
-
+## TLS
+If you want to use TLS, you have to generate a certificate. 
 
 1. Generate a certificate.
 2. Rename your certificate to ``cert.pem`` and your private key to ``privKey.pem`` and if you have chain certificate, rename it to ``chain.pem``.
