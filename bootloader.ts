@@ -231,7 +231,7 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         });
 
         webdavServer.afterRequest((arg, next) => {
-            Log.info("[S] OUT [" + arg.request.socket.remoteAddress + "] >", "(" + arg.response.statusCode + ") " + arg.responseBody);
+            // Log.info("[S] OUT [" + arg.request.socket.remoteAddress + "] >", "(" + arg.response.statusCode + ") " + arg.responseBody);
             next();
         });
 

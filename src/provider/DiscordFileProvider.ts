@@ -54,7 +54,6 @@ export default class DiscordFileProvider extends BaseProvider {
     }
 
     public async createRawReadStream(file: IFile): Promise<Readable> {
-        Log.info(".createRawReadStream() - file: " + file.name);
         return (await (new HttpStreamPool(file).getDownloadStream(async (id) => {
             return (await this.client.getFilesChannel().messages.fetch(id)).attachments.first()!.url;
         })));

@@ -169,7 +169,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     /* ----------------------------------------------------------------------------------------- */
 
     protected _size(path: v2.Path, ctx: v2.SizeInfo, callback: v2.ReturnCallback<number>): void {
-        Log.info(".size", path.toString(), getContext(ctx));
+        // Log.info(".size", path.toString(), getContext(ctx));
 
         const stat = this.fs.statSync(path.toString());
 
@@ -218,7 +218,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     }
 
     protected _mimeType(path: v2.Path, ctx: v2.MimeTypeInfo, callback: v2.ReturnCallback<string>): void {
-        Log.info(".mimeType", path.toString(), getContext(ctx));
+        // Log.info(".mimeType", path.toString(), getContext(ctx));
         const stat = this.fs.statSync(path.toString());
 
         if (stat.isFile()) {
@@ -639,7 +639,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     }
 
     protected _lastModifiedDate(path: v2.Path, ctx: v2.LastModifiedDateInfo, callback: v2.ReturnCallback<number>): void {
-        Log.info(".lastModifiedDate", path.toString(), getContext(ctx));
+        // Log.info(".lastModifiedDate", path.toString(), getContext(ctx));
 
         if (this.fs.statSync(path.toString()).isDirectory()) {
             return callback(undefined, new Date().getTime());

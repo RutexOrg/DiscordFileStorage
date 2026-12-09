@@ -27,6 +27,8 @@ export default class HttpStreamPool {
         if (userAgent) {
             this.userAgent = userAgent;
         }
+
+        Log.info("[HttpStreamPool] Downloading file: " + file.name);
     }
 
     public async getDownloadStream(resolver: (id: string) => Promise<string>): Promise<Readable> {
@@ -63,7 +65,7 @@ export default class HttpStreamPool {
                     return;
                 }
 
-                Log.info("Resolving attachment URL for message: " + this.chunks[this.currentUrlIndex].id);
+                // Log.info("Resolving attachment URL for message: " + this.chunks[this.currentUrlIndex].id);
                 const url = await resolver(this.chunks[this.currentUrlIndex].id);
 
                 const res = await client.get<Readable>(url, {
