@@ -1,4 +1,5 @@
 import fs from "fs";
+import path from "path";
 
 export function truncate(str: string, n: number, includeDots: boolean = false) {
     return ((str.length > n) ? str.substr(0, n - 1) : str) + (includeDots && str.length > n ? '...' : '');
@@ -46,14 +47,70 @@ export function getEnv(name: string, assertString: string, type: "string" | "num
     return value;
 }
 
-export function readFileSyncOrUndefined(path: string): Buffer | undefined {
+/**
+ * Reads a PEM value that may be either the PEM content itself or a path to a PEM file.
+ * Returns undefined when the value is empty/missing or the fallback file does not exist.
+ * Throws when an explicitly provided value looks like a path but cannot be read.
+ */
+export function readPem(value: string | undefined, fallbackPath?: string): Buffer | undefined {
+    const trimmed = value?.trim();
+    if (trimmed) {
+        if (trimmed.includes("-----BEGIN ")) {
+            return Buffer.from(trimmed);
+        }
+
+        const resolved = path.resolve(trimmed);
+        try {
+            const data = fs.readFileSync(resolved);
+            if (data.length > 0) {
+                return data;
+            }
+        } catch {
+            throw new Error("PEM file not found or unreadable: " + resolved);
+        }
+        return undefined;
+    }
+
+    if (!fallbackPath) {
+        return undefined;
+    }
+
     try {
-        return fs.readFileSync(path);
-    } catch (error) {
-        console.warn("File " + path + " is not found. Skipping.");
+        const data = fs.readFileSync(fallbackPath);
+        return data.length > 0 ? data : undefined;
+    } catch {
         return undefined;
     }
 }
+
+export interface ICertParamsInfo {
+    key: Buffer;
+    cert: Buffer;
+    ca?: Buffer;
+}
+
+export function loadTlsOptions(params: { certsDir?: string; tlsKey?: string; tlsCert?: string; tlsChain?: string }): ICertParamsInfo {
+    const certsDir = path.resolve(params.certsDir ?? path.join(process.cwd(), "certs"));
+
+    const key = readPem(params.tlsKey, path.join(certsDir, "privkey.pem"));
+    const cert = readPem(params.tlsCert, path.join(certsDir, "cert.pem"));
+    const chain = readPem(params.tlsChain, path.join(certsDir, "chain.pem"));
+
+    if (!key) {
+        throw new Error("TLS key not found. Set TLS_KEY or place privkey.pem in the certs directory.");
+    }
+    if (!cert) {
+        throw new Error("TLS certificate not found. Set TLS_CERT or place cert.pem in the certs directory.");
+    }
+
+    const result: ICertParamsInfo = { key, cert };
+    if (chain && chain.length > 0) {
+        result.ca = chain;
+    }
+
+    return result;
+}
+
 
 export function checkIfFileExists(path: string, soft: boolean, assertString: string = ""): boolean {
     try {

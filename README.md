@@ -67,12 +67,31 @@ Other useful commands (all run with Bun):
 - ``bun run test:raw`` / ``test:http`` / ``test:staging`` – run a single suite.
 
 ## TLS
-If you want to use TLS, you have to generate a certificate. 
+To enable HTTPS, set ``ENABLE_HTTPS=true``. Certificate loading:
 
-1. Generate a certificate.
-2. Rename your certificate to ``cert.pem`` and your private key to ``privKey.pem`` and if you have chain certificate, rename it to ``chain.pem``.
-3. Put your certificate and private key to ``certs`` folder. (You have to create manually, its included in ``.gitignore``).
-4. Enable HTTPS in ``.env`` file. Set ``ENABLE_HTTPS`` to ``true``.
+- By default, files are read from ``CERTS_DIR`` (default: ``./certs``): ``privkey.pem``, ``cert.pem``, ``chain.pem``.
+- ``TLS_KEY``, ``TLS_CERT``, ``TLS_CHAIN`` override the corresponding file. Each value can be either a path to a PEM file **or** the PEM content itself.
+- ``TLS_CHAIN`` (CA chain) is optional.
+
+Some examples:
+
+```env
+ENABLE_HTTPS=true
+CERTS_DIR=/etc/dicloud/certs
+```
+
+```env
+ENABLE_HTTPS=true
+TLS_KEY=/etc/dicloud/certs/privkey.pem
+TLS_CERT=/etc/dicloud/certs/cert.pem
+TLS_CHAIN=/etc/dicloud/certs/chain.pem
+```
+
+```env
+ENABLE_HTTPS=true
+TLS_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+TLS_CERT="-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"
+```
 
 ## Encryption
 
@@ -82,8 +101,6 @@ To enable encryption:
 2. set ``ENCRYPT_PASS`` to your password. This password will be used to encrypt and decrypt files. \
 **WARNING**. If you lose this password, you **WILL NOT** be able to decrypt your files.
 
-
-***WANING***. Unless its look to work stable, encryption feature **still being tested**. Im not experienced in cryptography, so i cant guarantee that it will be secure or stable. Use it at your own risk.
 
 ## Authorization
 You can set authorization for the server. To do this, set ``AUTH`` to ``true`` in ``.env`` file.

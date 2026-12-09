@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client, GatewayIntentBits } from "discord.js";
@@ -7,7 +6,7 @@ import type { StagingOptions } from "./src/staging/types.js";
 import WebdavServer, { ServerOptions } from "./src/webdav/WebdavServer.js";
 import DiscordWebdavFilesystemHandler from "./src/webdav/WebdavFileSystem.js";
 import { registerWebPanel } from "./src/web/WebPanel.js";
-import { getEnv, checkIfFileExists, readFileSyncOrUndefined } from "./src/helper/utils.js";
+import { getEnv, loadTlsOptions } from "./src/helper/utils.js";
 import Log from "./src/Log.js";
 import { v2 as webdav } from "webdav-server/"
 import express from "express";
@@ -42,6 +41,12 @@ export interface IBootParams {
     stagingFlushRetryDelayMs?: number;
     uploadIdleTimeoutMs?: number;
     zipConcurrency?: number;
+
+    /** TLS configuration. Values can be a file path or PEM content. */
+    certsDir?: string;
+    tlsKey?: string;
+    tlsCert?: string;
+    tlsChain?: string;
 }
 
 export interface IBootParamsParsed extends IBootParams {
@@ -146,19 +151,10 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         let tlsOptions: https.ServerOptions | undefined;
         if (params.enableHttps) {
             Log.info("Detected ENABLE_HTTPS env variable. Starting web server with https enabled.");
-
-            // generate self-signed certificate: openssl req -x509 -newkey rsa:4096 -keyout privkey.pem -out cert.pem -days 365 -nodes
-            checkIfFileExists(path.join(process.cwd(), "certs", "privkey.pem"), false, "Please set ssl ./certs/privKey.pem or generate a self-signed certificate");
-            checkIfFileExists(path.join(process.cwd(), "certs", "cert.pem"), false, "Please set ssl ./certs/cert.pem or generate a self-signed certificate");
-            checkIfFileExists(path.join(process.cwd(), "certs", "chain.pem"), true, "If you have chain file, please set ssl ./certs/chain.pem or generate a self-signed certificate");
-
-            tlsOptions = {
-                key: readFileSyncOrUndefined(path.join(process.cwd(), "certs", "privkey.pem")),
-                cert: readFileSyncOrUndefined(path.join(process.cwd(), "certs", "cert.pem")),
-            };
-            const chain = readFileSyncOrUndefined(path.join(process.cwd(), "certs", "chain.pem"));
-            if (chain && chain.length > 0) {
-                tlsOptions.ca = chain;
+            const { key, cert, ca } = loadTlsOptions(params);
+            tlsOptions = { key, cert };
+            if (ca) {
+                tlsOptions.ca = ca;
             }
         }
 
@@ -268,7 +264,12 @@ export async function envBoot() {
 
     const stagingEnabled = getEnv("STAGING_ENABLED", "Enable the local upload staging area", "boolean", true) as boolean;
     const stagingDirectory = getEnv("STAGING_DIRECTORY", "Folder for staged upload files", "string", path.join(os.tmpdir(), "dicloud", "staging")) as string;
-    const zipConcurrency = getEnv("ZIP_CONCURRENCY", "Max concurrent streams while building a ZIP", "number", 5) as number;
+    const zipConcurrency = getEnv("ZIP_CONCURRENCY", "Max concurrent streams while building a ZIP", "number", 3) as number;
+
+    const certsDir = getEnv("CERTS_DIR", "Directory with TLS cert files (privkey.pem, cert.pem, chain.pem)", "string", "") as string;
+    const tlsKey = getEnv("TLS_KEY", "TLS private key (PEM content or path to file)", "string", "") as string;
+    const tlsCert = getEnv("TLS_CERT", "TLS certificate (PEM content or path to file)", "string", "") as string;
+    const tlsChain = getEnv("TLS_CHAIN", "TLS CA chain (PEM content or path to file, optional)", "string", "") as string;
 
     return await boot({
         token,
@@ -286,6 +287,10 @@ export async function envBoot() {
         stagingDirectory,
         stagingEnabled,
         zipConcurrency,
+        certsDir: certsDir || undefined,
+        tlsKey: tlsKey || undefined,
+        tlsCert: tlsCert || undefined,
+        tlsChain: tlsChain || undefined,
         startWebdavServer: true,
     })
 
