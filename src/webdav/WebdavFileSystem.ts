@@ -253,7 +253,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     // called on file download.
     async _openReadStream(path: v2.Path, ctx: v2.OpenReadStreamInfo, callback: v2.ReturnCallback<Readable>): Promise<void> {
         const filePath = path.toString();
-        Log.info(".openReadStream (path, estimatedSize, ctx)", filePath, ctx.estimatedSize, getContext(ctx));
+        // Log.info(".openReadStream (path, estimatedSize, ctx)", filePath, ctx.estimatedSize, getContext(ctx));
 
         try {
             const response = (ctx.context as unknown as { response?: ServerResponse }).response;
@@ -313,7 +313,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
             Log.info(".openReadStream, creating read stream: ", file);
             const readStream = await this.client.createReadStream(file);
-            Log.info(".openReadStream", "Stream opened: " + filePath);
+            // Log.info(".openReadStream", "Stream opened: " + filePath);
             return callback(undefined, readStream);
         } catch (err) {
             Log.error(".openReadStream", "Failed to open read stream for " + filePath, err);
@@ -407,7 +407,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         writer.on("error", (err) => {
             Log.info(".openWriteStream", "Stream error: " + filePath + " | " + err);
         });
-        Log.info(".openWriteStream", "Stream opened: " + filePath);
+        // Log.info(".openWriteStream", "Stream opened: " + filePath);
 
         return callback(undefined, writer);
     }
