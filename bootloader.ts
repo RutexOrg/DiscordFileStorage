@@ -168,6 +168,7 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 
             Log.info("Detected AUTH env variable. Starting webdav server with auth enabled.");
             serverLaunchOptions.users = params.usersParsed;
+            serverLaunchOptions.enableAuth = true;
 
             web.use((req, res, next) => {
                 if (!req.headers.authorization) {

@@ -34,7 +34,7 @@ export default class WebdavServer extends webdav.WebDAVServer {
 
         return new WebdavServer({
             privilegeManager: options.enableAuth ? privManager : undefined,
-            httpAuthentication: options.enableAuth ? new webdav.HTTPDigestAuthentication(userManager, "DICloud Server") : undefined,
+            httpAuthentication: options.enableAuth ? new webdav.HTTPBasicAuthentication(userManager, "DICloud Server") : undefined,
             ...options,
         }, app);
     }
