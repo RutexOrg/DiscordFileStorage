@@ -159,6 +159,12 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         }
 
 
+        // Lightweight health check (no auth required). Reflects whether the file system is loaded.
+        web.get("/health", (_req, res) => {
+            const ready = !!app.getFs();
+            res.status(ready ? 200 : 503).json({ status: ready ? "ok" : "loading" });
+        });
+
         if (params.enableAuth) {
             if (params.users.length === 0) {
                 Log.info("Please set the USERS to your users in format username:password,username:password or add at least one user.");
