@@ -5,6 +5,9 @@ import Dirent from "memfs/lib/Dirent.js";
 export interface IEntry {
     file: boolean,
     name: string,
+    size?: number,
+    created?: number,
+    modified?: number,
 }
 
 export default class VolumeEx extends Volume {
@@ -76,9 +79,37 @@ export default class VolumeEx extends Volume {
     // todo: reorganize this
     public getFilesAndFolders(path: string): IEntry[] {
         return this.readdirSync(path, { withFileTypes: true }).map((entry) => {
+            const full = path === "/" ? "/" + (entry as Dirent).name : path + "/" + (entry as Dirent).name;
+            let size: number | undefined;
+            let created: number | undefined;
+            let modified: number | undefined;
+            try {
+                const st = this.statSync(full);
+                if ((entry as Dirent).isFile()) {
+                    try {
+                        const f = this.getFile(full);
+                        size = f.size;
+                        created = f.created ? new Date(f.created).getTime() : (st.birthtimeMs || st.ctimeMs) || undefined;
+                        modified = f.modified ? new Date(f.modified).getTime() : st.mtimeMs || undefined;
+                    } catch (e) {
+                        size = undefined;
+                        created = (st.birthtimeMs || st.ctimeMs) || undefined;
+                        modified = st.mtimeMs || undefined;
+                    }
+                } else {
+                    try { size = this.getTreeSizeRecursive(full); } catch (e) { size = 0; }
+                    created = (st.birthtimeMs || st.ctimeMs) || undefined;
+                    modified = st.mtimeMs || undefined;
+                }
+            } catch (e) {
+                // ignore
+            }
             return {
                 file: (entry as Dirent).isFile(),
                 name: (entry as Dirent).name.toString(),
+                size,
+                created,
+                modified,
             }
         });
     }
