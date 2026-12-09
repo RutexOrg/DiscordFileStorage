@@ -13,7 +13,7 @@ import VolumeEx from "../file/VolumeEx.js";
 import Log from "../Log.js";
 import { ENCRYPTION_OVERHEAD } from "../provider/DiscordFileProvider";
 import { UploadAbortedError } from "../staging/types.js";
-import type StagedUpload from "../staging/StagedUpload.js";
+import type { IUploadSession } from "../staging/types.js";
 
 
 class VirtualDiscordFileSystemSerializer implements v2.FileSystemSerializer {
@@ -89,7 +89,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     }
 
     /** The provider has the file: publish it, replacing whatever the path held before. */
-    private commitUpload(session: StagedUpload, previous: IFile) {
+    private commitUpload(session: IUploadSession, previous: IFile) {
         const filePath = session.targetPath;
         if (!this.fs.pathExists(filePath) || !this.fs.statSync(filePath).isFile()) {
             // Deleted (or turned into a folder) while the upload was running: the data must not come back.
@@ -112,7 +112,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     }
 
     /** The upload will never be committed: remove the placeholder, keep the previous content. */
-    private rollbackUpload(session: StagedUpload, entryCreatedByUpload: boolean) {
+    private rollbackUpload(session: { targetPath: string }, entryCreatedByUpload: boolean) {
         const filePath = session.targetPath;
         if (!entryCreatedByUpload) {
             return; // an overwrite never touched the previous entry, so there is nothing to restore
@@ -143,7 +143,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
      * webdav-server only pipes the request body into our stream. When the client goes away it neither ends
      * nor destroys that stream, so the disconnect is detected here and the upload is cancelled.
      */
-    private watchRequest(session: StagedUpload, ctx: v2.OpenWriteStreamInfo, writer: Writable) {
+    private watchRequest(session: IUploadSession, ctx: v2.OpenWriteStreamInfo, writer: Writable) {
         const request = (ctx.context as unknown as { request?: IncomingMessage }).request;
         if (!request || typeof request.once !== "function") {
             return;
@@ -265,7 +265,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
             const live = this.client.getStaging().getLive(filePath);
             if (live) {
                 const complete = live.sealed || (live.declaredSize !== null && await live.waitUntilSealed());
-                if (complete && !live.isTerminal && live.finalSize !== null && this.client.getStaging().getLive(filePath) === live) {
+                if (complete && !live.isTerminal && live.hasLocalCopy && live.finalSize !== null && this.client.getStaging().getLive(filePath) === live) {
                     if (response?.destroyed) {
                         Log.info(".openReadStream", "Client is gone, not opening a stream: " + filePath);
                         return callback(new Error("Client disconnected"));
@@ -274,7 +274,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
                         return callback(Errors.ResourceNotFound);
                     }
                     try {
-                        const stream = await live.createCompleteReadStream();
+                        const stream = await live.createCompleteReadStream!();
                         // webdav-server pipes the stream into the response but does not destroy it when the
                         // client goes away: close the local handle together with the response.
                         response?.once("close", () => stream.destroy());
@@ -323,24 +323,34 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
 
     /**
-     * PUT. The body is written to the local staging area and the request ends as soon as the last byte is on
-     * disk; the provider upload runs in the background from that file (see src/staging). The file system entry
-     * is only touched when the provider has the complete file, so a failed or cancelled upload never leaves
-     * a half-written file behind.
+     * PUT. The body normally goes through the local staging area: it is written to disk and the request ends as
+     * soon as the last byte is there, while the provider upload continues in the background (see src/staging).
+     * When staging is disabled, not writable or too small for the announced file, the body goes straight to the
+     * provider instead. The file system entry is only touched when the provider has the complete file, so a
+     * failed or cancelled upload never leaves a half-written file behind.
      */
     async _openWriteStream(path: v2.Path, ctx: v2.OpenWriteStreamInfo, callback: v2.ReturnCallback<Writable>): Promise<void> {
-        const { targetSource, estimatedSize, mode } = ctx;
+        const { targetSource, mode } = ctx;
         const filePath = path.toString();
-        Log.info(".openWriteStream", targetSource, estimatedSize, mode);
+        const declaredSize = getDeclaredSize(ctx);
+        Log.info(".openWriteStream", targetSource, declaredSize, mode);
 
-        let session: StagedUpload;
+        const staging = this.client.getStaging();
+        const decision = await staging.canUseStaging(declaredSize, true);
+        if (!decision.ok) {
+            Log.warn(
+                ".openWriteStream",
+                "Staging is not used for " + filePath + ": " + decision.reason + ". Uploading directly to the provider",
+            );
+        }
+
+        let session: IUploadSession;
         try {
             const stat = this.fs.statSync(filePath);
             if (!stat.isFile()) {
                 return callback(Errors.InvalidOperation);
             }
 
-            const staging = this.client.getStaging();
             // A second upload of the same path supersedes the first one. Its rollback may remove the placeholder
             // entry it created, so the entry is checked again right after.
             await staging.supersede(filePath);
@@ -353,23 +363,41 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
             }
             const previous = this.fs.getFile(filePath);
 
-            session = await staging.startUpload({
+            const startArgs = {
                 targetPath: filePath,
-                declaredSize: estimatedSize > 0 ? estimatedSize : null,
+                declaredSize,
                 file: createVFile(path.fileName(), 0, this.client.shouldEncryptFiles()),
-                mapError: (error) => this.mapWriteError(error),
+                mapError: (error: Error) => this.mapWriteError(error),
                 hooks: {
-                    onCommit: (s) => this.commitUpload(s, previous),
-                    onRollback: (s) => this.rollbackUpload(s, entryCreatedByUpload),
-                    onDiscardChunks: (chunks) => this.queueChunksForDeletion(chunks),
+                    onCommit: (s: IUploadSession) => this.commitUpload(s, previous),
+                    onRollback: (s: IUploadSession) => this.rollbackUpload(s, entryCreatedByUpload),
+                    onDiscardChunks: (chunks: IChunkInfo[]) => this.queueChunksForDeletion(chunks),
                 },
-            });
+            };
+            try {
+                session = decision.ok ? await staging.startUpload(startArgs) : await staging.startDirectUpload(startArgs);
+            } catch (err) {
+                // Nothing was published: drop the placeholder this request may have created.
+                this.rollbackUpload({ targetPath: filePath }, entryCreatedByUpload);
+                throw err;
+            }
         } catch (err) {
             Log.error(".openWriteStream", "Failed to start upload of " + filePath, err);
             return callback(err instanceof Error ? err : new Error(String(err)));
+        } finally {
+            // The session now reserves its own remaining bytes (or staging was not used at all): the
+            // preflight reservation must not keep the space of this upload twice.
+            decision.release?.();
         }
 
-        const writer = session.createWriter();
+        let writer: Writable;
+        try {
+            writer = session.createWriter();
+        } catch (err) {
+            const error = err instanceof Error ? err : new Error(String(err));
+            session.abort(error);
+            return callback(this.mapWriteError(error));
+        }
         this.watchRequest(session, ctx, writer);
 
         writer.on("finish", () => {
@@ -666,4 +694,23 @@ function getContext(ctx: v2.IContextInfo) {
         useragent: ctx.context.headers.find("user-agent", "unkown useragent"),
         uri: ctx.context.requested.uri,
     }
+}
+
+/**
+ * Size the client announced for the request body, or null when it did not announce one (chunked transfer).
+ *
+ * webdav-server derives `estimatedSize` from `Content-Length` and reports 0 both for an explicit
+ * `Content-Length: 0` (an empty file) and for a missing header, so the raw request header is consulted when
+ * the context comes from HTTP. A real empty file is therefore distinguishable from an unknown size.
+ */
+function getDeclaredSize(ctx: v2.OpenWriteStreamInfo): number | null {
+    const request = (ctx.context as v2.HTTPRequestContext | undefined)?.request;
+    const raw = request?.headers["content-length"];
+    if (raw !== undefined) {
+        const value = Array.isArray(raw) ? raw[0] : raw;
+        const parsed = Number.parseInt(value, 10);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+    }
+    // No HTTP request (an external context) or no Content-Length: fall back to what webdav-server estimated.
+    return ctx.estimatedSize > 0 ? ctx.estimatedSize : null;
 }

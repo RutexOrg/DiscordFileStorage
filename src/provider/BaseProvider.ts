@@ -5,7 +5,8 @@ import { createVFile, IFile } from "../file/IFile";
 import { PassThrough, pipeline, Readable, Transform, Writable } from "stream";
 import { gcm } from '@noble/ciphers/aes';
 import { Cipher, utf8ToBytes } from '@noble/ciphers/utils';
-import { withResolvers } from "../helper/utils";
+import { withResolvers, ensureStringLength } from "../helper/utils";
+import { scryptSync } from "crypto";
 
 import Log from "../Log";
 export interface IDelayedDeletionEntry {
@@ -35,14 +36,21 @@ export default abstract class BaseProvider {
     }
 
 
-    private createCipher(iv: Uint8Array): Cipher {
-        const key = utf8ToBytes(this.client.getEncryptPassword());
-        return gcm(key, iv);
+    private createCipher(iv: Uint8Array, salt?: Uint8Array): Cipher {
+        const password = this.client.getEncryptPassword();
+        // Backwards compatibility: files written before the KDF change have no salt. They were encrypted with
+        // the zero-padded 32-byte password, so keep that path alive for them; everything new uses scrypt.
+        if (!salt || salt.length === 0) {
+            const key = utf8ToBytes(ensureStringLength(password, 32));
+            return gcm(key, iv);
+        }
+        const key = scryptSync(password, Buffer.from(salt), 32);
+        return gcm(new Uint8Array(key), iv);
     }
 
     private async createReadStreamWithDecryption(file: IFile): Promise<Readable> {
         const readStream = await this.createRawReadStream(file);
-        const decipher = this.createCipher(file.iv);
+        const decipher = this.createCipher(file.iv, file.salt);
         const decryptedRead = new PassThrough();
 
         const encryptedChunkSize = this.calculateSavedFileSize();
@@ -132,7 +140,7 @@ export default abstract class BaseProvider {
 
     private async createWriteStreamWithEncryption(file: IFile): Promise<Writable> {
         const rawWriteStream = await this.createRawWriteStream(file);
-        const cipher = this.createCipher(file.iv);
+        const cipher = this.createCipher(file.iv, file.salt);
         const writeStreamAwaiter = withResolvers();
 
         let buffer = new MutableBuffer(this.calculateProviderMaxSize());

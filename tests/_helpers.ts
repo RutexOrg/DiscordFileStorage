@@ -4,7 +4,7 @@ import http from "http";
 import os from "os";
 import path from "path";
 import { Readable, Writable } from "stream";
-import * as uvu from "uvu";
+import { test as bunTest } from "bun:test";
 
 import BaseProvider from "../src/provider/BaseProvider.js";
 import { IChunkInfo, IFile } from "../src/file/IFile.js";
@@ -23,41 +23,26 @@ process.env["DICLOUD_LOG"] ??= "silent";
 /* ----------------------------------------------------------------------------------------- */
 
 /**
- * `uvu.test` with a per-test timeout. A test that waits for something that never happens fails with its
- * name instead of stalling the whole run (uvu only prints the failures once the suite has finished).
- * The timer also keeps the event loop alive while a test runs: the staging timers are unref'd by design,
- * which is fine next to a listening HTTP server but lets a bare test process exit early.
+ * `bun:test` with a per-test timeout. A test that waits for something that never happens fails with its
+ * name instead of stalling the whole run. The timer also keeps the event loop alive while a test runs:
+ * the staging timers are unref'd by design, which is fine next to a listening HTTP server but lets a bare
+ * test process exit early.
  */
-type TestFn = (ctx: uvu.Context) => void | Promise<void>;
+type TestFn = () => void | Promise<void>;
 
-function withTimeout(name: string, fn: TestFn, timeoutMs: number): TestFn {
-    // TEST_ONLY=<part of the name> runs just the matching tests (uvu has no name filter).
+function withFilter(name: string, fn: TestFn): TestFn {
+    // TEST_ONLY=<part of the name> runs just the matching tests.
     if (process.env["TEST_ONLY"] && !name.includes(process.env["TEST_ONLY"])) {
         return () => {};
     }
-    return async (ctx) => {
-        let timer: NodeJS.Timeout | undefined;
-        try {
-            await Promise.race([
-                Promise.resolve().then(() => fn(ctx)),
-                new Promise<never>((_resolve, reject) => {
-                    timer = setTimeout(() => reject(new Error('Test "' + name + '" timed out after ' + timeoutMs + " ms")), timeoutMs);
-                }),
-            ]);
-        } finally {
-            clearTimeout(timer);
-        }
-    };
+    return fn;
 }
 
 export const test = Object.assign(
-    (name: string, fn: TestFn, timeoutMs = 30_000) => uvu.test(name, withTimeout(name, fn, timeoutMs)),
+    (name: string, fn: TestFn, timeoutMs = 30_000) => bunTest(name, withFilter(name, fn), timeoutMs),
     {
-        before: uvu.test.before,
-        after: uvu.test.after,
-        only: (name: string, fn: TestFn, timeoutMs = 30_000) => uvu.test.only(name, withTimeout(name, fn, timeoutMs)),
-        skip: uvu.test.skip,
-        run: uvu.test.run,
+        only: (name: string, fn: TestFn, timeoutMs = 30_000) => bunTest.only(name, withFilter(name, fn), timeoutMs),
+        skip: (name: string, fn: TestFn, timeoutMs = 30_000) => bunTest.skip(name, withFilter(name, fn), timeoutMs),
     },
 );
 
@@ -107,7 +92,7 @@ export function listFiles(directory: string): string[] {
     return fs.existsSync(directory) ? fs.readdirSync(directory).sort() : [];
 }
 
-/** `assert.rejects` is not part of uvu/assert: awaits a rejection and checks its message. */
+/** Awaits a rejection and checks its message. */
 export async function expectRejection(promise: Promise<unknown>, matcher: RegExp, label = "promise"): Promise<Error> {
     try {
         await promise;
@@ -331,6 +316,7 @@ export class FakeVolume {
             created: new Date(),
             modified: new Date(),
             iv: new Uint8Array(0),
+            salt: new Uint8Array(0),
             encrypted: false,
         };
         this.files.set(filePath, placeholder);
@@ -365,8 +351,6 @@ export function makeArea(options: Partial<StagingOptions> = {}, provider: FakePr
     const area = new StagingArea(
         {
             directory,
-            ttlMs: 60_000,
-            sweepIntervalMs: 10,
             flushRetryDelayMs: 10,
             readBlockSize: 256 * 1024,
             ...options,
@@ -396,6 +380,7 @@ export async function startUpload(area: StagingArea, args: StartArgs) {
             created: new Date(),
             modified: new Date(),
             iv: new Uint8Array(0),
+            salt: new Uint8Array(0),
             encrypted: false,
         },
         hooks: args.hooks,
@@ -472,9 +457,9 @@ export async function startTestApp(
     const app = await bootWithClient(handle.client, {
         ...DEFAULT_BOOT_PARAMS,
         ...overrides,
+        stagingEnabled: stagingOverrides.enabled ?? overrides.stagingEnabled,
         stagingDirectory: stagingOverrides.directory ?? stagingDirectory,
-        // Short lifetimes and retry delays: the tests should not wait minutes for what production tolerates.
-        stagingTtlMs: stagingOverrides.ttlMs ?? overrides.stagingTtlMs ?? 2000,
+        // Short retry delays: the tests should not wait seconds for what production tolerates.
         stagingFlushRetryDelayMs: stagingOverrides.flushRetryDelayMs ?? 20,
         uploadIdleTimeoutMs: stagingOverrides.idleTimeoutMs,
     });
@@ -604,6 +589,8 @@ export function putSlowly(
         /** The client stalls for `pauseMs` once that many bytes were sent (a bad link). */
         pauseAfterBytes?: number;
         pauseMs?: number;
+        /** Send the body without a Content-Length header (chunked transfer), like a client that did not size it. */
+        chunked?: boolean;
     } = {},
 ): Promise<HttpResponse | "aborted"> {
     return new Promise((resolve, reject) => {
@@ -611,7 +598,7 @@ export function putSlowly(
         let answered = false;
         const req = http.request(baseUrl + "/dav" + filePath, {
             method: "PUT",
-            headers: { "Content-Length": String(data.length) },
+            headers: options.chunked ? {} : { "Content-Length": String(data.length) },
         }, (res) => {
             const chunks: Buffer[] = [];
             res.on("data", (chunk: Buffer) => chunks.push(chunk));

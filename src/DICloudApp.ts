@@ -268,12 +268,28 @@ export default class DICloudApp {
         const file = await axios.get(attachment.url, { responseType: "arraybuffer" });
         try {
             const data = JSON.parse(file.data.toString()) as IFilesDesc;
-            
+
             this.fs = VolumeEx.fromJSON(data as any);
             this.metadataMessage = message;
 
         } catch (e) {
             Log.error(e);
+            // Recoverability: the Discord copy may be corrupted, but a local backup written by a previous
+            // saveToDrive() call can still carry the last known good state. Try it before giving up.
+            const backupPath = os.tmpdir() + "/discordfs.json";
+            if (nodeFS.existsSync(backupPath)) {
+                try {
+                    const raw = nodeFS.readFileSync(backupPath);
+                    const data = JSON.parse(raw.toString()) as IFilesDesc;
+                    this.fs = VolumeEx.fromJSON(data as any);
+                    this.metadataMessage = message;
+                    Log.info("Loaded metadata from the local backup at " + backupPath + "; the Discord copy will be repaired on the next save.");
+                    this.markForUpload();
+                    return;
+                } catch (backupErr) {
+                    Log.error("Local backup could not be parsed either", backupErr);
+                }
+            }
             printAndExit("Failed to parse JSON file. Is the file corrupted?");
         }
 
@@ -317,8 +333,13 @@ export default class DICloudApp {
     }
 
     private saveToDrive() {
-        Log.info("Saving files to disk... ( " + os.tmpdir() + "/discordfs.json )");
-        nodeFS.writeFileSync(os.tmpdir() + "/discordfs.json", JSON.stringify(this.fs.toJSON()));
+        const target = os.tmpdir() + "/discordfs.json";
+        const tmp = target + ".tmp";
+        Log.info("Saving files to disk... ( " + target + " )");
+        // Atomic write: a crash mid-write leaves the previous file (or no file) intact instead of a
+        // half-written one. renameSync on the same filesystem replaces the destination atomically.
+        nodeFS.writeFileSync(tmp, JSON.stringify(this.fs.toJSON()));
+        nodeFS.renameSync(tmp, target);
     }
 
 

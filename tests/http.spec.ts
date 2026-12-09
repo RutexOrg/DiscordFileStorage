@@ -1,9 +1,10 @@
-import * as assert from "uvu/assert";
+import { assert } from "./assert";
 import * as fs from "fs";
 
 import { ENCRYPTION_OVERHEAD, MAX_CHUNK_SIZE } from "../src/provider/DiscordFileProvider.js";
 import type DICloudApp from "../src/DICloudApp.js";
 import type StagedUpload from "../src/staging/StagedUpload.js";
+import type { IUploadSession } from "../src/staging/types.js";
 import type { StagedUploadPhase } from "../src/staging/types.js";
 import type { FakeDiscord } from "../src/testing/FakeDiscord.js";
 import type { HttpResponse } from "./_helpers.js";
@@ -47,26 +48,12 @@ async function settle(app: DICloudApp, filePath: string): Promise<StagedUploadPh
 
 /** The session of the upload of `filePath` that is in progress. */
 async function liveUpload(app: DICloudApp, filePath: string): Promise<StagedUpload> {
-    let found: StagedUpload | undefined;
+    let found: IUploadSession | undefined;
     await waitFor(() => {
         found = app.getStaging().getLive(filePath);
         return !!found;
     }, 5000, "the upload of " + filePath + " to start");
-    return found!;
-}
-
-/** The session of a cancelled or failed upload of `filePath` (kept on disk until the TTL expires). */
-async function retainedUpload(app: DICloudApp, filePath: string): Promise<StagedUpload> {
-    let found: StagedUpload | undefined;
-    await waitFor(() => {
-        found = app.getStaging().getRetained().find((session) => session.targetPath === filePath);
-        return !!found;
-    }, 5000, "the upload of " + filePath + " to be retained");
-    return found!;
-}
-
-function readManifest(session: StagedUpload) {
-    return JSON.parse(fs.readFileSync(session.manifestPath, "utf8")) as { ranges: Array<[number, number]>; sealed: boolean };
+    return found! as StagedUpload;
 }
 
 function contentLength(headers: HttpResponse["headers"]): number {
@@ -157,34 +144,55 @@ test("a GET that arrives while the body is still being received waits for the co
     }, {}, { folders: ["/early"] });
 });
 
-test("a cancelled upload leaves no file, keeps the known bytes for the TTL and removes them afterwards", async () => {
+test("staging disabled: the body goes straight to the provider and still commits", async () => {
+    await withApp(async (t) => {
+        const data = makeData(1 * MiB + 500 * KiB, 21);
+        assert.is((await put(t.baseUrl, "/direct/a.bin", data)).status, 201);
+        assert.is(await settle(t.app, "/direct/a.bin"), "committed");
+
+        const downloaded = await get(t.baseUrl, "/direct/a.bin");
+        assert.is(downloaded.status, 200);
+        assert.ok(downloaded.body.equals(data));
+        assert.is(contentLength((await head(t.baseUrl, "/direct/a.bin")).headers), data.length);
+        assert.equal(filesChannelMessages(t.discord).length, chunkCount(data.length));
+        assert.equal(listFiles(t.stagingDirectory), []);
+    }, {}, { folders: ["/direct"], staging: { enabled: false } });
+});
+
+test("staging disabled: a newer upload of the same path still supersedes the older one", async () => {
+    await withApp(async (t) => {
+        const first = makeData(3 * MiB, 22);
+        const second = makeData(400 * KiB, 23);
+
+        const older = putSlowly(t.baseUrl, "/direct2/a.bin", first, { chunkSize: 64 * KiB, delayMs: 2 });
+        await waitFor(() => (t.app.getStaging().getLive("/direct2/a.bin")?.committedBytes ?? 0) >= 256 * KiB, 5000, "the direct upload to be in progress");
+
+        const newer = await put(t.baseUrl, "/direct2/a.bin", second);
+        assert.ok(newer.status === 200 || newer.status === 201, "the newer upload wins, got " + newer.status);
+        assert.is(putStatus(await older), 409, "the superseded upload is rejected");
+
+        assert.is(await settle(t.app, "/direct2/a.bin"), "committed");
+        const downloaded = await get(t.baseUrl, "/direct2/a.bin");
+        assert.ok(downloaded.body.equals(second), "the content of the newer upload");
+        assert.equal(filesChannelMessages(t.discord).length, 1, "only the chunks of the winning upload");
+    }, {}, { folders: ["/direct2"], staging: { enabled: false } });
+});
+
+test("a cancelled upload leaves no file and deletes the staged bytes right away", async () => {
     await withApp(async (t) => {
         const data = makeData(12 * MiB, 2);
 
-        const outcome = await putSlowly(t.baseUrl, "/cancel/a.bin", data, { chunkSize: 512 * KiB, abortAfterBytes: 2 * MiB });
-        assert.is(outcome, "aborted");
-
-        const session = await retainedUpload(t.app, "/cancel/a.bin");
-        assert.is(session.phase, "aborted");
-        assert.ok(session.committedBytes >= 512 * KiB, "some bytes were received before the cancel");
+        const uploading = putSlowly(t.baseUrl, "/cancel/a.bin", data, { chunkSize: 512 * KiB, abortAfterBytes: 2 * MiB });
+        const session = await liveUpload(t.app, "/cancel/a.bin");
+        await waitFor(() => session.committedBytes >= 512 * KiB, 5000, "some bytes to arrive before the cancel");
+        assert.is(await uploading, "aborted");
+        assert.is(await session.settled, "aborted");
         assert.ok(session.committedBytes < 6 * MiB, "the upload stopped early");
-        assert.ok(fs.existsSync(session.filePath), "the known bytes stay on disk");
 
-        // The file system never saw the file, and Discord got nothing.
+        // The file system never saw the file, Discord got nothing and the partial bytes are gone.
         assert.is((await head(t.baseUrl, "/cancel/a.bin")).status, 404);
         assert.equal(filesChannelMessages(t.discord), []);
-
-        // The manifest describes exactly the bytes on disk, which is what a resumed upload would start from.
-        await session.persistManifest();
-        assert.equal(readManifest(session).ranges, [[0, session.committedBytes]]);
-        assert.is(readManifest(session).sealed, false);
-
-        // Nothing accessed the file for the TTL: the sweeper removes it.
-        const ttl = t.app.getStaging().getOptions().ttlMs;
-        assert.is(await t.app.getStaging().sweep(session.lastAccessAt + ttl - 1), 0);
-        assert.is(await t.app.getStaging().sweep(session.lastAccessAt + ttl), 1);
-        assert.equal(listFiles(t.stagingDirectory), []);
-        assert.equal(t.app.getStaging().getRetained(), []);
+        await expectStagingEmpty(t.stagingDirectory);
     }, {}, { folders: ["/cancel"] });
 });
 
@@ -200,7 +208,6 @@ test("a chunk that was in flight when the client cancelled is deleted from Disco
         assert.equal(filesChannelMessages(t.discord), []);
 
         release(); // the in-flight send completes now, after the upload is gone
-        await retainedUpload(t.app, "/cancel/b.bin");
         await expectLateChunkQueued(t.app, t.discord);
         await flushDeletionQueue(t.app);
         assert.equal(filesChannelMessages(t.discord), [], "no orphan left in the channel");
@@ -230,7 +237,11 @@ test("DELETE of an upload Discord is still receiving discards the commit and the
     await withApp(async (t) => {
         const release = t.discord.holdSends();
         const data = makeData(1 * MiB, 5);
+        const sendsBefore = t.discord.stats().sends;
         assert.is((await put(t.baseUrl, "/del/b.bin", data)).status, 201);
+        // The DELETE must hit an upload whose chunk send is already in flight, otherwise there is no
+        // "late chunk" to discard and the test races the flusher.
+        await waitFor(() => t.discord.stats().sends > sendsBefore, 5000, "the chunk send to be in flight");
         assert.is((await del(t.baseUrl, "/del/b.bin")).status, 200);
 
         release();
@@ -239,8 +250,6 @@ test("DELETE of an upload Discord is still receiving discards the commit and the
         assert.equal(filesChannelMessages(t.discord), []);
         assert.is((await head(t.baseUrl, "/del/b.bin")).status, 404);
         assert.ok(!t.app.getFs().existsSync("/del/b.bin"), "no entry is left behind");
-        // The staged bytes are kept for the TTL like after any other abort; the sweeper removes them.
-        assert.ok(await t.app.getStaging().sweep(Date.now() + t.app.getStaging().getOptions().ttlMs) >= 1);
         await expectStagingEmpty(t.stagingDirectory);
     }, {}, { folders: ["/del"] });
 });
@@ -261,8 +270,6 @@ test("two uploads of the same path: the newer one wins, the older one is answere
         release();
 
         assert.is(await settle(t.app, "/dup/a.bin"), "committed");
-        // The loser's bytes are kept for the TTL like after any cancel; the sweeper removes them.
-        assert.ok(await t.app.getStaging().sweep(Date.now() + t.app.getStaging().getOptions().ttlMs) >= 1);
         await expectStagingEmpty(t.stagingDirectory);
         const downloaded = await get(t.baseUrl, "/dup/a.bin");
         assert.is(downloaded.status, 200);
@@ -286,14 +293,14 @@ test("a failed Discord send is retried, the client does not notice", async () =>
     }, {}, { folders: ["/retry"] });
 });
 
-test("when Discord keeps failing after the client is done, the file is rolled back and the bytes kept for the TTL", async () => {
+test("when Discord keeps failing after the client is done, the file is rolled back and the staged bytes deleted", async () => {
     await withApp(async (t) => {
         const data = makeData(1 * MiB, 9);
         t.discord.failNextSends(10);
 
         // The 201 was already sent when the bytes hit the disk (documented trade-off of the pipeline) ...
         assert.is((await put(t.baseUrl, "/fail/a.bin", data)).status, 201);
-        const session = t.app.getStaging().getLive("/fail/a.bin");
+        const session = t.app.getStaging().getLive("/fail/a.bin")! as StagedUpload;
         assert.ok(session);
         assert.is(await session.settled, "failed");
         assert.ok(t.discord.stats().sendFailures >= t.app.getStaging().getOptions().flushRetries + 1, "every flush attempt failed");
@@ -301,11 +308,8 @@ test("when Discord keeps failing after the client is done, the file is rolled ba
         // ... so the rollback is what the client sees afterwards: no half-uploaded file.
         assert.is((await head(t.baseUrl, "/fail/a.bin")).status, 404);
         assert.equal(filesChannelMessages(t.discord), []);
-        assert.is(t.app.getStaging().getRetained()[0], session);
-        assert.ok(fs.existsSync(session.filePath), "a resumed upload can reuse the bytes");
-
-        assert.is(await t.app.getStaging().sweep(session.lastAccessAt + t.app.getStaging().getOptions().ttlMs), 1);
-        assert.equal(listFiles(t.stagingDirectory), []);
+        await waitFor(() => !fs.existsSync(session.filePath), 5000, "the staged bytes to be deleted");
+        await expectStagingEmpty(t.stagingDirectory);
     }, {}, { folders: ["/fail"] });
 });
 
@@ -321,10 +325,7 @@ test("when Discord keeps failing while the client is still sending, the upload i
         assert.ok(t.discord.stats().sendFailures >= t.app.getStaging().getOptions().flushRetries + 1, "every flush attempt failed");
         assert.is((await head(t.baseUrl, "/fail/b.bin")).status, 404);
         assert.equal(filesChannelMessages(t.discord), []);
-        const retained = t.app.getStaging().getRetained();
-        assert.is(retained.length, 1);
-        assert.is(retained[0].phase, "failed");
-        assert.ok(retained[0].committedBytes < data.length, "the upload ended before the body was complete");
+        await expectStagingEmpty(t.stagingDirectory);
     }, {}, { folders: ["/fail"] });
 });
 
@@ -334,11 +335,8 @@ test("an upload that stalls is cancelled after the idle timeout", async () => {
         // The link dies for 800 ms after the first megabyte; the server gives up after 300 ms without data.
         const outcome = await putSlowly(t.baseUrl, "/stall/a.bin", data, { chunkSize: 512 * KiB, delayMs: 10, pauseAfterBytes: 1 * MiB, pauseMs: 800 });
         assert.is(putStatus(outcome), 404);
-        const retained = t.app.getStaging().getRetained();
-        assert.is(retained.length, 1);
-        assert.is(retained[0].phase, "aborted");
-        assert.ok(retained[0].committedBytes < data.length);
         assert.is((await head(t.baseUrl, "/stall/a.bin")).status, 404);
+        await expectStagingEmpty(t.stagingDirectory);
     }, {}, { folders: ["/stall"], staging: { idleTimeoutMs: 300 } });
 });
 
@@ -392,7 +390,7 @@ test("overwriting a file: a cancelled overwrite keeps the old content, a finishe
         const version2 = makeData(12 * MiB, 15);
         const outcome = await putSlowly(t.baseUrl, "/over/a.bin", version2, { chunkSize: 512 * KiB, abortAfterBytes: 4 * MiB });
         assert.is(outcome, "aborted");
-        await retainedUpload(t.app, "/over/a.bin");
+        await expectStagingEmpty(t.stagingDirectory);
         let downloaded = await get(t.baseUrl, "/over/a.bin");
         assert.ok(downloaded.body.equals(version1), "the previous version is still there");
         assert.equal([...filesChannelMessages(t.discord)].sort(), [...oldMessages].sort(), "and so are its chunks");
@@ -422,6 +420,20 @@ test("encrypted files round-trip and are stored bigger than the plain text", asy
         const downloaded = await get(t.baseUrl, "/enc/a.bin");
         assert.ok(downloaded.body.equals(data));
     }, { enableEncrypt: true, encryptPassword: "test-password" }, { folders: ["/enc"] });
+});
+
+test("staging disabled: encrypted files round-trip directly through the provider", async () => {
+    await withApp(async (t) => {
+        const data = makeData(700 * KiB, 27);
+        assert.is((await put(t.baseUrl, "/enc-direct/a.bin", data)).status, 201);
+        assert.is(await settle(t.app, "/enc-direct/a.bin"), "committed");
+
+        const downloaded = await get(t.baseUrl, "/enc-direct/a.bin");
+        assert.is(downloaded.status, 200);
+        assert.ok(downloaded.body.equals(data));
+        assert.is(t.app.getFs().getFile("/enc-direct/a.bin").encrypted, true);
+        assert.equal(listFiles(t.stagingDirectory), []);
+    }, { enableEncrypt: true, encryptPassword: "test-password" }, { folders: ["/enc-direct"], staging: { enabled: false } });
 });
 
 test("request bodies that look like forms or JSON are stored byte for byte", async () => {
@@ -467,6 +479,38 @@ test("an empty file is stored and served", async () => {
     }, {}, { folders: ["/empty"] });
 });
 
+test("a chunked upload without Content-Length is accepted and served (direct)", async () => {
+    await withApp(async (t) => {
+        const data = makeData(300 * KiB, 19);
+        const response = await putSlowly(t.baseUrl, "/chunked/a.bin", data, { chunkSize: 64 * KiB, chunked: true });
+        assert.ok(response !== "aborted", "the body was accepted");
+        assert.ok(response !== "aborted" && (response.status === 200 || response.status === 201), "the body was accepted");
+        assert.is(await settle(t.app, "/chunked/a.bin"), "committed");
+
+        const downloaded = await get(t.baseUrl, "/chunked/a.bin");
+        assert.is(downloaded.status, 200);
+        assert.ok(downloaded.body.equals(data));
+        assert.equal(listFiles(t.stagingDirectory), []);
+    }, {}, { folders: ["/chunked"] });
+});
+
+test("staging with insufficient free space falls back to a direct upload", async () => {
+    await withApp(async (t) => {
+        const data = makeData(800 * KiB, 25);
+        // Pretend the staging file system is almost full: the announced file cannot fit next to the uploads
+        // that are already running, so this upload must bypass staging instead of running out of space.
+        t.app.getStaging().freeBytes = async () => 1024;
+
+        assert.is((await put(t.baseUrl, "/fallback/a.bin", data)).status, 201);
+        assert.is(await settle(t.app, "/fallback/a.bin"), "committed");
+        assert.equal(listFiles(t.stagingDirectory), [], "no staged bytes were used");
+
+        const downloaded = await get(t.baseUrl, "/fallback/a.bin");
+        assert.is(downloaded.status, 200);
+        assert.ok(downloaded.body.equals(data));
+    }, {}, { folders: ["/fallback"] });
+});
+
 test("shutdown waits for an upload Discord is still receiving, then persists it", async () => {
     await withApp(async (t) => {
         const release = t.discord.holdSends();
@@ -492,4 +536,3 @@ test("no unhandled rejections or uncaught exceptions in the http suite", () => {
     assert.equal(uncaughtExceptions, []);
 });
 
-test.run();

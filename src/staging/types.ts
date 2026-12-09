@@ -1,49 +1,34 @@
 import os from "os";
 import path from "path";
-import type { IChunkInfo } from "../file/IFile.js";
-import type StagedUpload from "./StagedUpload.js";
+import type { Readable, Writable } from "stream";
+import type { IChunkInfo, IFile } from "../file/IFile.js";
 
 /**
- * Lifecycle of one staged upload.
+ * Lifecycle of one upload session.
  *
- *   receiving  -> the client is still sending the body, the disk writer is attached
- *   sealed     -> the client is done, the staged file is complete, the provider flush continues
+ *   receiving  -> the client is still sending the body
+ *   sealed     -> the client is done, the complete local copy exists (staged sessions only)
  *   committed  -> the provider stores the file, the entry was published
- *   failed     -> the provider flush failed after all retries (the staged file is kept until the TTL expires)
+ *   failed     -> the provider upload failed after all retries
  *   aborted    -> cancelled by the client, superseded by a newer upload of the same path, deleted, idle timeout, shutdown
- *   orphaned   -> found on disk at boot, left over by a previous process
  *
- * Only `committed` publishes the file. Everything else rolls the file system back to the previous state.
+ * Only `committed` publishes the file. Everything else rolls the file system back and deletes any staged
+ * bytes right away: every upload is independent of earlier attempts, nothing is resumed.
  */
-export type StagedUploadPhase = "receiving" | "sealed" | "committed" | "failed" | "aborted" | "orphaned";
+export type StagedUploadPhase = "receiving" | "sealed" | "committed" | "failed" | "aborted";
 
-export const TERMINAL_PHASES: ReadonlySet<StagedUploadPhase> = new Set(["committed", "failed", "aborted", "orphaned"]);
-
-/**
- * Sidecar file of a staged upload. It is the only place that knows which bytes of the staged file are valid,
- * so it is what makes "resume instead of re-upload" possible after a cancel or a crash.
- * `ranges` is a sorted list of disjoint half-open intervals: memory and disk usage depend on the number of
- * intervals, not on the file size.
- */
-export interface IUploadManifest {
-    version: 1;
-    id: string;
-    targetPath: string;
-    declaredSize: number | null;
-    createdAt: number;
-    lastAccessAt: number;
-    sealed: boolean;
-    finalSize: number | null;
-    ranges: Array<[number, number]>;
-}
+export const TERMINAL_PHASES: ReadonlySet<StagedUploadPhase> = new Set(["committed", "failed", "aborted"]);
 
 export interface StagingOptions {
-    /** Root folder for staged files. Must have enough free space for the largest concurrent uploads. */
+    /** When false, uploads bypass the staging folder and go straight to the provider. */
+    enabled: boolean;
+    /** Preferred root folder for staged files. */
     directory: string;
-    /** A staged file that nobody accesses for this long is deleted. */
-    ttlMs: number;
-    /** How often the sweeper looks for expired staged files and refreshes manifests of live uploads. */
-    sweepIntervalMs: number;
+    /**
+     * Folders tried in order when `directory` cannot be created or written to. The first writable one wins.
+     * When none of them works, uploads go straight to the provider.
+     */
+    fallbackDirectories: string[];
     /** A receiving upload that gets no data for this long is cancelled. 0 disables the timeout. */
     idleTimeoutMs: number;
     /** Granularity used by the provider flusher when reading the staged file. Bounds the memory per upload. */
@@ -55,9 +40,13 @@ export interface StagingOptions {
 }
 
 export const DEFAULT_STAGING_OPTIONS: StagingOptions = {
+    enabled: true,
     directory: path.join(os.tmpdir(), "dicloud", "staging"),
-    ttlMs: 2 * 60 * 1000,
-    sweepIntervalMs: 10 * 1000,
+    fallbackDirectories: [
+        path.join(os.homedir(), "dicloud", "staging"),
+        "/tmp/dicloud/staging",
+        path.join(os.tmpdir(), "dicloud", "staging"),
+    ],
     idleTimeoutMs: 2 * 60 * 1000,
     readBlockSize: 1024 * 1024,
     flushRetries: 3,
@@ -88,15 +77,46 @@ export function isTerminalPhase(phase: StagedUploadPhase): boolean {
 }
 
 /**
- * Callbacks the owner of a staged upload (the WebDAV layer) uses to publish or undo it.
+ * The part of an upload the owner of the file system needs, regardless of whether the body goes through the
+ * local staging folder (`StagedUpload`) or straight to the provider (`DirectUpload`).
+ */
+export interface IUploadSession {
+    readonly id: string;
+    targetPath: string;
+    readonly declaredSize: number | null;
+    readonly file: IFile;
+    readonly phase: StagedUploadPhase;
+    readonly abortReason?: Error;
+    readonly createdAt: number;
+    readonly settled: Promise<StagedUploadPhase>;
+    readonly isTerminal: boolean;
+    readonly sealed: boolean;
+    readonly finalSize: number | null;
+    readonly committedBytes: number;
+    readonly visibleSize: number | null;
+    /** True when `createCompleteReadStream()` can serve the file from a local copy while the provider catches up. */
+    readonly hasLocalCopy: boolean;
+    hooks?: IUploadHooks;
+
+    abort(reason?: Error): boolean;
+    onTerminal(listener: (session: IUploadSession, error?: Error) => void): void;
+    waitUntilSealed(): Promise<boolean>;
+    createWriter(): Writable;
+    /** Only staged sessions have a complete local copy that can be served while the provider catches up. */
+    createCompleteReadStream?(): Promise<Readable>;
+    toDebugString(): string;
+}
+
+/**
+ * Callbacks the owner of an upload (the WebDAV layer) uses to publish or undo it.
  * All of them are invoked synchronously from the session, so there is no window in which a stale upload could
  * publish over a newer one.
  */
 export interface IUploadHooks {
     /** The provider now stores the file: publish `session.file` as the new content of `session.targetPath`. */
-    onCommit(session: StagedUpload): void;
+    onCommit(session: IUploadSession): void;
     /** The upload will never be committed: undo whatever was created for it. The previous content is untouched. */
-    onRollback(session: StagedUpload, error: Error): void;
+    onRollback(session: IUploadSession, error: Error): void;
     /** Chunks that reached the provider for an attempt that is being abandoned must be deleted there. */
     onDiscardChunks(chunks: IChunkInfo[]): void;
 }

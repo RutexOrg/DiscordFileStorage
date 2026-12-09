@@ -2,17 +2,15 @@ FROM oven/bun:1
 
 WORKDIR /app
 
-COPY package.json bun.lock tsconfig.json ./
+COPY package.json bun.lock ./
 COPY src ./src
-COPY out ./out
+COPY bootloader.ts index.ts ./
 COPY .env ./
 
 RUN bun install --frozen-lockfile
-RUN bun run build
 
 RUN mkdir -p certs
 EXPOSE 3000/tcp
-
 ENV NODE_ENV=production
 
 CMD ["bun", "run", "start"]

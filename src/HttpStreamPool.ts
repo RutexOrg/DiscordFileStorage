@@ -1,5 +1,5 @@
 import Log from "./Log.js";
-import structuredClone from "@ungap/structured-clone";
+// Bun provides a global structuredClone; no polyfill needed.
 import client from "./helper/AxiosInstance.js";
 
 import { AxiosError } from "axios";
@@ -31,7 +31,7 @@ export default class HttpStreamPool {
 
     public async getDownloadStream(resolver: (id: string) => Promise<string>): Promise<Readable> {
         if (this.chunks.length == 0) {
-            console.warn("[HttpStreamPool] No urls to download, returning empty stream");
+            Log.info("[HttpStreamPool] No urls to download, returning empty stream");
             return Readable.from([]);
         }
 
@@ -101,10 +101,10 @@ export default class HttpStreamPool {
 
     private handleError(err: unknown, stream: PassThrough) {
         if (err instanceof AxiosError && err.code === 'ECONNABORTED') {
-            console.error("[HttpStreamPool] Request timeout:", err.message);
+            Log.error("[HttpStreamPool] Request timeout:", err.message);
             stream.emit("error", new Error("Request timeout"));
         } else {
-            console.error("[HttpStreamPool] Error:", err);
+            Log.error("[HttpStreamPool] Error:", err);
             stream.emit("error", err instanceof Error ? err : new Error("Unknown error occurred"));
         }
         this.cleanupStream(stream);

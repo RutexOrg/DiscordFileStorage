@@ -7,6 +7,8 @@ export interface IFile {
     created: Date;
     modified: Date;
     iv: Uint8Array
+    /** Random salt used to derive the encryption key for this file (empty/missing for legacy files). */
+    salt?: Uint8Array
     // uploaded: boolean;
     encrypted: boolean;
 }
@@ -32,6 +34,7 @@ export function createVFile(name: string, size: number = 0, encrypted: boolean):
         created: new Date(),
         modified: new Date(),
         encrypted,
-        iv: encrypted ? randomBytes(16) : new Uint8Array(0)
+        iv: encrypted ? randomBytes(16) : new Uint8Array(0),
+        salt: encrypted ? randomBytes(16) : new Uint8Array(0)
     };
 }

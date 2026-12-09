@@ -23,7 +23,11 @@ export function registerWebPanel(
     // ZIP download of a folder (or a single file). Streams are opened in batches so that a folder with
     // hundreds of files never holds hundreds of open read streams / concurrent provider downloads.
     web.get(/.*\.zip$/, async (req, res) => {
-        const requestedPath = req.path.replace(".zip", "");
+        const requestedPath = safeRequestPath(req.path.endsWith(".zip") ? req.path.slice(0, -4) : req.path);
+        if (!requestedPath) {
+            res.status(400).send("Invalid path");
+            return;
+        }
         LogSafe("Requested zip path:", requestedPath);
 
         if (!app.getFs().existsSync(requestedPath)) {
@@ -78,7 +82,11 @@ export function registerWebPanel(
 
     // Plain file listing page.
     web.get("/*", async (req, res) => {
-        const requestedPath = req.path;
+        const requestedPath = safeRequestPath(req.path);
+        if (!requestedPath) {
+            res.status(400).send("Invalid path");
+            return;
+        }
         LogSafe("Requested path:", requestedPath);
 
         if (!app.getFs().existsSync(requestedPath)) {
@@ -94,13 +102,44 @@ export function registerWebPanel(
     });
 }
 
+function safeRequestPath(input: string): string | null {
+    let decoded: string;
+    try {
+        decoded = decodeURIComponent(input);
+    } catch {
+        return null;
+    }
+    // Normalize separators and collapse traversal segments; the virtual FS is rooted at "/" so a normalized
+    // path can never escape the managed tree, but we still reject anything that decodes to a null byte.
+    const normalized = path.posix.normalize(decoded.replace(/\\/g, "/"));
+    if (normalized.includes("\u0000")) {
+        return null;
+    }
+    if (normalized === "" ) {
+        return "/";
+    }
+    return normalized;
+}
+
 function LogSafe(...args: unknown[]): void {
     // Avoid importing Log here to keep this module free of side effects; console is fine for the browser.
     // eslint-disable-next-line no-console
     console.log(...args);
 }
 
+function escapeHtml(value: string): string {
+    return value
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
 function buildListingHtml(requestedPath: string, parentPath: string, files: IEntry[], relativePath: string): string {
+    const safeRequested = escapeHtml(requestedPath);
+    const safeParent = escapeHtml(parentPath);
+    const safeRelative = escapeHtml(relativePath);
     return `
 <!DOCTYPE html>
 <html>
@@ -125,9 +164,9 @@ function buildListingHtml(requestedPath: string, parentPath: string, files: IEnt
     <body>
         <div class="menu">
             <a href="/" class="menu-item">Home</a>
-            <a href="${parentPath}" class="menu-item">Parent</a>
-            <a href="${requestedPath}" class="menu-item">Refresh</a>
-            ${requestedPath !== "/" ? `<a href="${requestedPath}.zip" class="menu-item">Download ZIP</a>` : ""}
+            <a href="${safeParent}" class="menu-item">Parent</a>
+            <a href="${safeRequested}" class="menu-item">Refresh</a>
+            ${requestedPath !== "/" ? `<a href="${safeRequested}.zip" class="menu-item">Download ZIP</a>` : ""}
         </div>
         <h1>DICloud Files</h1>
         <ul>
@@ -138,8 +177,8 @@ function buildListingHtml(requestedPath: string, parentPath: string, files: IEnt
                     const zipPath = !file.file ? `${currentPath}/${file.name}.zip` : null;
                     return `
             <li class="file">
-                <a href="${filePath}">${file.file ? "" : "dir "}${file.name}</a>
-                ${zipPath ? `<a href="${zipPath}" class="zip-link">zip</a>` : ""}
+                <a href="${escapeHtml(filePath)}">${file.file ? "" : "dir "}${escapeHtml(file.name)}</a>
+                ${zipPath ? `<a href="${escapeHtml(zipPath)}" class="zip-link">zip</a>` : ""}
             </li>`;
                 })
                 .join("")}

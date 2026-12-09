@@ -1,11 +1,19 @@
 import fs from "fs";
 import path from "path";
+import { randomUUID } from "crypto";
 import BaseProvider from "../provider/BaseProvider.js";
 import { IFile } from "../file/IFile.js";
 import Log from "../Log.js";
+import DirectUpload from "./DirectUpload.js";
 import StagedUpload from "./StagedUpload.js";
 import UploadFlusher from "./UploadFlusher.js";
-import { DEFAULT_STAGING_OPTIONS, IUploadHooks, IUploadManifest, StagingOptions, UploadAbortedError } from "./types.js";
+import {
+    DEFAULT_STAGING_OPTIONS,
+    IUploadHooks,
+    IUploadSession,
+    StagingOptions,
+    UploadAbortedError,
+} from "./types.js";
 
 export interface IStartUploadArgs {
     /** Virtual path the upload will be published to. */
@@ -19,140 +27,241 @@ export interface IStartUploadArgs {
     mapError?: (error: Error) => Error;
 }
 
+/** Answer of the preflight check that decides between the staging folder and a direct provider upload. */
+export interface IStagingDecision {
+    ok: boolean;
+    /** Why staging cannot be used; only set when `ok` is false. */
+    reason?: string;
+    /**
+     * Releases the space this decision reserved for the announced file. Call it once the upload is registered
+     * (the running session then reserves its remaining bytes) or when the upload is abandoned.
+     */
+    release?: () => void;
+}
+
 /**
- * Owns every staged upload of this process and the staging folder.
+ * Owns every upload of this process, the staging folder and the choice between staging and a direct upload.
  *
  *  - one live upload per path: a new upload of a path supersedes (aborts) the previous one, so two uploads can
  *    never override each other or commit in the wrong order;
- *  - the staged file of a committed upload is deleted as soon as the provider has the file; every other staged
- *    file (cancelled, failed, superseded, left by a previous process) is deleted once nobody accessed it for
- *    `ttlMs` (2 minutes by default);
- *  - `whenSettled(path)` lets readers wait for a live upload instead of serving half of a file.
+ *  - every upload starts from scratch. There is no manifest and no resume: whatever an interrupted process
+ *    left in the folder is removed at `init()`, and the staged file of every finished upload (committed,
+ *    failed or aborted) is deleted immediately;
+ *  - staging is used only when it is enabled, its folder is writable and the announced size fits next to the
+ *    remaining bytes of the uploads that are already running. Otherwise the upload goes straight to the
+ *    provider, so a full or read-only disk never breaks uploads.
  *
  * The class knows nothing about the virtual file system: all effects on it go through `IUploadHooks`, which
  * are invoked synchronously at the moment the upload becomes terminal.
  */
 export default class StagingArea {
     private readonly options: StagingOptions;
+    /** Effective staging folder after the write test and fallbacks. */
+    private directory: string;
+    private usable = false;
     /** The upload that currently owns a path. At most one live upload per path. */
-    private readonly slots = new Map<string, StagedUpload>();
-    /** Every session known to this process, including retained partials waiting for the TTL. */
-    private readonly sessions = new Map<string, StagedUpload>();
+    private readonly slots = new Map<string, IUploadSession>();
+    /** Every live session known to this process. Finished sessions are removed as soon as their file is gone. */
+    private readonly sessions = new Map<string, IUploadSession>();
+    /** Removals still in flight, so `stop()` can wait for every staged file to be gone. */
+    private readonly pendingRemovals = new Set<Promise<void>>();
+    /** Bytes reserved by uploads that passed the preflight but are not registered as a session yet. */
+    private pendingDeclaredBytes = 0;
     /** Per-path chains that serialise `startUpload`, so concurrent uploads of one path cannot interleave. */
     private readonly chains = new Map<string, Promise<unknown>>();
-    private sweepTimer?: NodeJS.Timeout;
     private ready = false;
     private closed = false;
 
     constructor(options: Partial<StagingOptions> | undefined, private readonly provider: BaseProvider) {
         this.options = { ...DEFAULT_STAGING_OPTIONS, ...(options ?? {}) };
+        this.directory = this.options.directory;
     }
 
     public getOptions(): StagingOptions {
         return this.options;
     }
 
+    /** Effective folder (the configured one, or the first writable fallback). */
+    public getDirectory(): string {
+        return this.directory;
+    }
+
+    /** True when uploads can actually be staged right now. */
+    public isAvailable(): boolean {
+        return this.ready && this.usable && !this.closed;
+    }
+
     /* ----------------------------------------------------------------------------------------- */
     /* Lifecycle                                                                                 */
     /* ----------------------------------------------------------------------------------------- */
 
-    /** Creates the staging folder, adopts whatever a previous process left there and starts the sweeper. */
-    public async init(): Promise<void> {
-        await fs.promises.mkdir(this.options.directory, { recursive: true });
-        await this.adoptLeftovers();
-        this.ready = true;
-        this.sweepTimer = setInterval(() => {
-            this.sweep().catch((err) => Log.error("[StagingArea] Sweep failed", err));
-        }, this.options.sweepIntervalMs);
-        this.sweepTimer.unref?.();
-    }
-
     /**
-     * Files found in the staging folder at boot belong to a process that is gone (or to another instance that
-     * is still running and keeps its manifests fresh). They are adopted as read-only partials: usable by the
-     * search stub, deleted by the sweeper once the TTL since their last access has passed.
+     * Picks a writable staging folder (the configured one or a standard fallback), removes whatever a previous
+     * process left there and starts accepting uploads. When nothing is writable the area stays open but every
+     * upload goes directly to the provider.
      */
-    private async adoptLeftovers(): Promise<void> {
-        const now = Date.now();
-        let names: string[] = [];
-        try {
-            names = await fs.promises.readdir(this.options.directory);
-        } catch (err) {
-            Log.error("[StagingArea] Cannot read the staging folder " + this.options.directory, err);
+    public async init(): Promise<void> {
+        this.closed = false;
+        this.pendingDeclaredBytes = 0;
+        this.usable = false;
+        if (!this.options.enabled) {
+            Log.info("[StagingArea] Upload staging is disabled, uploads will go straight to the provider");
+            this.ready = true;
             return;
         }
 
-        for (const name of names) {
-            if (!name.endsWith(".json")) {
-                continue;
-            }
-            const manifestPath = path.join(this.options.directory, name);
-            try {
-                const manifest = JSON.parse(await fs.promises.readFile(manifestPath, "utf8")) as IUploadManifest;
-                if (!manifest || manifest.version !== 1 || typeof manifest.id !== "string" || typeof manifest.targetPath !== "string") {
-                    throw new Error("Unexpected manifest format in " + name);
-                }
-                const session = StagedUpload.fromManifest(manifest, this.options);
-                if (!(await fs.promises.stat(session.filePath).catch(() => undefined))) {
-                    await fs.promises.rm(manifestPath, { force: true }).catch(() => undefined);
-                    continue;
-                }
-                this.sessions.set(session.id, session);
-                Log.info("[StagingArea] Found staged file from a previous process: " + session.toDebugString());
-            } catch (err) {
-                Log.error("[StagingArea] Removing unreadable staging files for " + name, err);
-                await fs.promises.rm(manifestPath, { force: true }).catch(() => undefined);
-                await fs.promises.rm(manifestPath.slice(0, -".json".length) + ".part", { force: true }).catch(() => undefined);
-            }
+        const directory = await this.findWritableDirectory();
+        if (!directory) {
+            Log.error("[StagingArea] No writable staging folder found, uploads will go straight to the provider");
+            this.ready = true;
+            return;
         }
 
-        await this.removeStrayFiles(now);
+        this.directory = directory;
+        this.options.directory = directory;
+        await this.clearDirectory();
+        this.usable = true;
+        this.ready = true;
+        Log.info("[StagingArea] Staging folder: " + this.directory);
     }
 
     /**
-     * Removes files that belong to nobody: data files without a readable manifest (a process died between
-     * creating the file and its manifest, a manifest got lost) and leftover temp files. Only files older
-     * than the TTL go, because a young one may belong to a live instance (or to a manifest write of this
-     * very process) that is a moment away from finishing.
+     * Tries the configured folder first, then the standard fallbacks. A folder counts as writable only when
+     * the server can create it and write a probe file there, not merely when it exists.
      */
-    private async removeStrayFiles(now: number): Promise<void> {
-        let names: string[] = [];
+    private async findWritableDirectory(): Promise<string | null> {
+        const candidates = uniqueDirectories([this.options.directory, ...this.options.fallbackDirectories]);
+        for (const candidate of candidates) {
+            try {
+                await fs.promises.mkdir(candidate, { recursive: true });
+                const probe = path.join(candidate, ".dicloud-write-test-" + process.pid + "-" + randomUUID());
+                const handle = await fs.promises.open(probe, "w");
+                try {
+                    await handle.write("ok");
+                } finally {
+                    await handle.close();
+                    await fs.promises.rm(probe, { force: true });
+                }
+                if (path.resolve(candidate) !== path.resolve(this.options.directory)) {
+                    Log.error("[StagingArea] Configured staging folder is not writable, using fallback: " + candidate);
+                }
+                return candidate;
+            } catch (err) {
+                Log.error(
+                    "[StagingArea] Staging folder is not writable: " + candidate + " | " + (err instanceof Error ? err.message : String(err)),
+                );
+            }
+        }
+        return null;
+    }
+
+    private async clearDirectory(): Promise<void> {
+        let names: string[];
         try {
-            names = await fs.promises.readdir(this.options.directory);
-        } catch {
-            return; // the folder is gone: nothing to clean up, uploads fail with their own error
+            names = await fs.promises.readdir(this.directory);
+        } catch (err) {
+            Log.error("[StagingArea] Cannot read the staging folder " + this.directory, err);
+            return;
         }
         for (const name of names) {
-            // Data files and manifests that belong to no session (a manifest write in progress belongs to a
-            // session that was registered before the write started, so a young file is never touched).
-            const extension = /\.(part|json|tmp)$/.exec(name)?.[1];
-            if (!extension) {
+            const filePath = path.join(this.directory, name);
+            try {
+                await fs.promises.rm(filePath, { recursive: true, force: true });
+                Log.info("[StagingArea] Removed leftover staging file at boot: " + name);
+            } catch (err) {
+                Log.error("[StagingArea] Failed to remove leftover staging file " + filePath, err);
+            }
+        }
+    }
+
+    /**
+     * Decides whether an upload with the announced size can use the staging folder. Existing live uploads are
+     * taken into account: their remaining expected bytes are reserved out of the free space, so a new upload
+     * cannot consume the room they still need. With `reserve`, the announced bytes are held until `release()`
+     * is called, which also covers the uploads that pass this check but are not registered yet.
+     */
+    public async canUseStaging(declaredSize: number | null, reserve = false): Promise<IStagingDecision> {
+        if (!this.options.enabled) {
+            return { ok: false, reason: "staging is disabled" };
+        }
+        if (!this.ready || !this.usable || this.closed) {
+            return { ok: false, reason: "staging folder is not writable" };
+        }
+        // Staging is only used when the size is known: without a Content-Length there is nothing to compare
+        // the free space against, so the upload goes straight to the provider instead of risking a full disk.
+        // An explicit "Content-Length: 0" is a real empty file and is staged like any other.
+        if (declaredSize === null) {
+            return { ok: false, reason: "the request did not announce its body size" };
+        }
+        if (declaredSize === 0) {
+            return { ok: true };
+        }
+
+        const free = await this.freeBytes();
+        if (free === null) {
+            return { ok: true };
+        }
+        const reserved = this.reservedBytes();
+        const needed = declaredSize + reserved;
+        if (free >= needed) {
+            return reserve ? { ok: true, ...this.reserveBytes(declaredSize) } : { ok: true };
+        }
+        return {
+            ok: false,
+            reason:
+                "not enough free space in " + this.directory + ": need " + needed + " bytes (" + declaredSize +
+                " for this upload + " + reserved + " reserved by running uploads), have " + free,
+        };
+    }
+
+    /** Holds `bytes` for an upload that is about to start; the returned `release` gives them back exactly once. */
+    private reserveBytes(bytes: number): { release: () => void } {
+        this.pendingDeclaredBytes += bytes;
+        let released = false;
+        return {
+            release: () => {
+                if (!released) {
+                    released = true;
+                    this.pendingDeclaredBytes = Math.max(0, this.pendingDeclaredBytes - bytes);
+                }
+            },
+        };
+    }
+
+    /** Bytes the running uploads still expect to write, i.e. what the free-space check must leave them. */
+    public reservedBytes(): number {
+        let reserved = this.pendingDeclaredBytes;
+        for (const session of this.live()) {
+            // Direct sessions never touch the staging disk, so they do not reserve space there.
+            if (!session.hasLocalCopy) {
                 continue;
             }
-            const id = name.slice(0, -extension.length - 1).replace(/\.json$/, "");
-            if (this.sessions.has(id)) {
+            const expected = session.finalSize ?? session.declaredSize;
+            if (expected === null) {
                 continue;
             }
-            const filePath = path.join(this.options.directory, name);
-            const stats = await fs.promises.stat(filePath).catch(() => undefined);
-            if (!stats || now - stats.mtimeMs >= this.options.ttlMs) {
-                Log.info("[StagingArea] Removing staging file without an owner: " + name);
-                await fs.promises.rm(filePath, { force: true }).catch(() => undefined);
-            }
+            reserved += Math.max(0, expected - session.committedBytes);
+        }
+        return reserved;
+    }
+
+    /** Free bytes available to this process on the staging file system, or null when it cannot be queried. */
+    public async freeBytes(): Promise<number | null> {
+        try {
+            const stats = await fs.promises.statfs(this.directory);
+            return Number(stats.bavail) * Number(stats.bsize);
+        } catch (err) {
+            Log.error("[StagingArea] Cannot read the free space of " + this.directory, err);
+            return null;
         }
     }
 
     /**
      * Aborts every upload that is still receiving (their clients are gone anyway), gives sealed uploads a
-     * chance to finish their provider flush, then aborts the rest. The staged files of unfinished uploads stay
-     * on disk until the TTL expires.
+     * chance to finish their provider flush, then aborts the rest and deletes every staged file.
      */
     public async stop(graceMs = 0): Promise<void> {
         this.closed = true;
-        if (this.sweepTimer) {
-            clearInterval(this.sweepTimer);
-            this.sweepTimer = undefined;
-        }
         const reason = () => new UploadAbortedError("Server is shutting down");
         for (const session of this.live()) {
             if (session.phase === "receiving") {
@@ -166,14 +275,17 @@ export default class StagingArea {
                 new Promise((resolve) => setTimeout(resolve, graceMs).unref?.()),
             ]);
         }
-        for (const session of this.live()) {
+        const sessions = [...this.sessions.values()];
+        for (const session of sessions) {
             session.abort(reason());
         }
-        await Promise.all([...this.sessions.values()].map((session) => session.persistManifest(true).catch(() => undefined)));
-        // Keep the staged bytes for the TTL, but do not leave open descriptors behind: a stopped process
-        // holds no uploads anymore, and a collected FileHandle is an error in current Node versions.
-        await Promise.all([...this.sessions.values()].map((session) => session.closeHandles().catch(() => undefined)));
+        // `onTerminal` already schedules a removal; awaiting every pending removal here guarantees the folder
+        // is empty when shutdown resolves (idempotent, so a second call is harmless).
+        await Promise.all(sessions.map((session) => this.forget(session)));
+        await Promise.all([...this.pendingRemovals]);
+        this.pendingDeclaredBytes = 0;
         this.ready = false;
+        this.usable = false;
     }
 
     /* ----------------------------------------------------------------------------------------- */
@@ -190,6 +302,9 @@ export default class StagingArea {
             if (!this.ready || this.closed) {
                 throw new UploadAbortedError("Staging area is not accepting uploads");
             }
+            if (!this.usable) {
+                throw new UploadAbortedError("Staging folder is not available");
+            }
             await this.supersede(args.targetPath);
 
             const session = StagedUpload.create({
@@ -204,10 +319,8 @@ export default class StagingArea {
 
             try {
                 await session.open();
-                await session.persistManifest(true);
             } catch (err) {
-                this.sessions.set(session.id, session);
-                this.forget(session);
+                await this.forget(session);
                 throw args.mapError ? args.mapError(err instanceof Error ? err : new Error(String(err))) : err;
             }
 
@@ -220,6 +333,46 @@ export default class StagingArea {
             flusher.start();
 
             Log.info("[StagingArea] Started upload " + session.toDebugString());
+            return session;
+        });
+    }
+
+    /**
+     * Starts an upload that writes straight to the provider. Used when staging is disabled, its folder is not
+     * writable or the file does not fit next to the running uploads.
+     */
+    public startDirectUpload(args: IStartUploadArgs): Promise<DirectUpload> {
+        return this.serialize(args.targetPath, async () => {
+            if (!this.ready || this.closed) {
+                throw new UploadAbortedError("Staging area is not accepting uploads");
+            }
+            await this.supersede(args.targetPath);
+
+            const session = new DirectUpload(
+                {
+                    targetPath: args.targetPath,
+                    declaredSize: args.declaredSize,
+                    file: args.file,
+                    hooks: args.hooks,
+                    idleTimeoutMs: this.options.idleTimeoutMs,
+                    mapError: args.mapError,
+                },
+                randomUUID(),
+            );
+            session.onTerminal((s, error) => this.onTerminal(s, error));
+
+            try {
+                await session.open(this.provider);
+            } catch (err) {
+                await this.forget(session);
+                throw args.mapError ? args.mapError(err instanceof Error ? err : new Error(String(err))) : err;
+            }
+
+            this.sessions.set(session.id, session);
+            this.slots.set(session.targetPath, session);
+            session.armIdleTimer();
+
+            Log.info("[StagingArea] Started direct upload " + session.toDebugString());
             return session;
         });
     }
@@ -268,20 +421,19 @@ export default class StagingArea {
             this.slots.delete(oldPath);
             session.targetPath = newPath;
             this.slots.set(newPath, session);
-            session.persistManifest(true).catch((err) => Log.error("[StagingArea] Failed to update manifest of " + newPath, err));
             moved++;
         }
         return moved;
     }
 
     /** The live (not yet terminal) upload of a path. */
-    public getLive(path: string): StagedUpload | undefined {
+    public getLive(path: string): IUploadSession | undefined {
         const session = this.slots.get(path);
         return session && !session.isTerminal ? session : undefined;
     }
 
     /** Resolves when the live upload of a path has been committed, has failed or was aborted. */
-    public async whenSettled(path: string): Promise<StagedUpload | undefined> {
+    public async whenSettled(path: string): Promise<IUploadSession | undefined> {
         const session = this.slots.get(path);
         if (!session) {
             return undefined;
@@ -290,70 +442,46 @@ export default class StagingArea {
         return session;
     }
 
-    /** Partial uploads kept on disk until the TTL expires (cancelled, failed, superseded, adopted at boot). */
-    public getRetained(): StagedUpload[] {
-        return [...this.sessions.values()].filter((session) => session.isTerminal && session.phase !== "committed");
-    }
-
     /* ----------------------------------------------------------------------------------------- */
     /* Housekeeping                                                                              */
     /* ----------------------------------------------------------------------------------------- */
 
-    /**
-     * Deletes every staged file that nobody accessed for `ttlMs`. Live uploads are never touched; their
-     * manifests are refreshed instead, which is how another process can tell them from leftovers.
-     * Returns the number of deleted files.
-     */
-    public async sweep(now: number = Date.now()): Promise<number> {
-        let removed = 0;
-        const releases: Array<Promise<void>> = [];
-        for (const session of [...this.sessions.values()]) {
-            if (!session.isTerminal) {
-                session.persistManifest(true).catch((err) => Log.error("[StagingArea] Failed to refresh manifest of " + session.targetPath, err));
-                continue;
-            }
-            const idle = now - session.lastAccessAt;
-            if (idle >= this.options.ttlMs) {
-                Log.info("[StagingArea] Deleting staged file after " + Math.round(idle / 1000) + "s without access: " + session.toDebugString());
-                releases.push(this.forget(session));
-                removed++;
-            }
-        }
-        await Promise.all(releases); // the files are really gone when sweep() returns
-        await this.removeStrayFiles(now);
-        return removed;
-    }
-
-    private live(): StagedUpload[] {
+    private live(): IUploadSession[] {
         return [...this.sessions.values()].filter((session) => !session.isTerminal);
     }
 
-    private onTerminal(session: StagedUpload, error?: Error): void {
+    private onTerminal(session: IUploadSession, error?: Error): void {
         if (this.slots.get(session.targetPath) === session) {
             this.slots.delete(session.targetPath);
         }
         try {
             if (session.phase === "committed") {
                 session.hooks?.onCommit(session);
-            } else if (session.phase !== "orphaned") {
+            } else {
                 session.hooks?.onRollback(session, error ?? new UploadAbortedError("Upload of " + session.targetPath + " ended unexpectedly"));
             }
         } catch (err) {
             Log.error("[StagingArea] Hook failed for " + session.targetPath, err);
         } finally {
-            // Committed: the provider has the file, the staged copy is not needed anymore.
-            // Local disk failure: the bytes cannot be trusted.
-            // Everything else is kept for the TTL so a resumed upload could reuse the known bytes.
-            if (session.phase === "committed" || session.dataUnreliable) {
-                this.forget(session);
-            }
+            // Every outcome is final: the staged copy is no longer needed (committed) or never reusable
+            // (failed/aborted). There is no resume, so it is deleted right away.
+            this.trackRemoval(this.forget(session));
         }
     }
 
-    /** Never rejects; the promise resolves once the staged file and its manifest are gone. */
-    private forget(session: StagedUpload): Promise<void> {
+    /** Remembers a removal so `stop()` can wait for it, and forgets it once the file is gone. */
+    private trackRemoval(removal: Promise<void>): void {
+        this.pendingRemovals.add(removal);
+        removal.finally(() => this.pendingRemovals.delete(removal)).catch(() => undefined);
+    }
+
+    /** Never rejects; the promise resolves once the staged file is gone (direct uploads have no file). */
+    private forget(session: IUploadSession): Promise<void> {
         this.sessions.delete(session.id);
-        return session.release().catch((err) => Log.error("[StagingArea] Failed to remove staged file of " + session.targetPath, err));
+        if (session instanceof StagedUpload) {
+            return session.release().catch((err) => Log.error("[StagingArea] Failed to remove staged file of " + session.targetPath, err));
+        }
+        return Promise.resolve();
     }
 
     /** Runs `fn` after every previously queued call for the same path has finished. */
@@ -378,4 +506,17 @@ function normalizePrefix(prefix: string): string {
 export function isBelowOrEqual(candidate: string, prefix: string): boolean {
     const base = normalizePrefix(prefix);
     return candidate === base || candidate.startsWith(base === "/" ? "/" : base + "/");
+}
+
+function uniqueDirectories(directories: string[]): string[] {
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const directory of directories) {
+        const resolved = path.resolve(directory);
+        if (!seen.has(resolved)) {
+            seen.add(resolved);
+            result.push(resolved);
+        }
+    }
+    return result;
 }

@@ -58,7 +58,13 @@ Copy the link and visit it. Follow the instructions to invite the bot to your se
 4. Create a file named ``.env`` in the root of the project. There example file ``env.example``, so you can just copy it and rename to ```.env```. You should fill the file with your data (token, server id). Other settings are optional and documented in the file. \
 __If you dont have opportunity to use .env file, you can set environment variables instead, they should have the same names as in `.env.example` file.__
 
-5. To run the bot, run ``bun run boot``. This will compile the project and start the bot.
+5. To run the bot, run ``bun run boot`` (or ``bun run start``). Bun runs the TypeScript sources directly, so no build step is required.
+
+Other useful commands (all run with Bun):
+- ``bun run start`` – start the bot from ``bootloader.ts``.
+- ``bun run dev`` – restart on change.
+- ``bun run test`` (or ``bun test``) – run the test suites with Bun's built-in runner.
+- ``bun run test:raw`` / ``test:http`` / ``test:staging`` – run a single suite.
 
 ## SSL
 Warning! At the moment SSL support **is not complete**. You can use it, but you have to be aware of potential security issues, since TLS_REJECT_UNAUTHORIZED is set to 0 because of some temponary problems with requests. \

@@ -67,7 +67,6 @@ export default class StagedFileReader extends Readable {
             if (bytesRead === 0) {
                 throw new Error("Staged file is shorter than expected: " + this.session.filePath);
             }
-            this.session.touch();
             this.position += bytesRead;
             this.push(block.subarray(0, bytesRead));
         } while (this.readAgain);

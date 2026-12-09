@@ -10,7 +10,17 @@ export default class Log {
 		console.log(message, ...args)
 	}
 
+	public static warn(message: any, ...args: any[]) {
+		if (this.silent) {
+			return;
+		}
+		console.warn(message, ...args)
+	}
+
 	static error(message: any, ...args: any[]) {
+		if (this.silent) {
+			return;
+		}
 		console.error(message, ...args)
 	}
 }

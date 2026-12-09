@@ -1,17 +1,14 @@
 {
   "name": "dicloud",
   "version": "3.0.0",
-  "main": "out/boot.js",
+  "main": "bootloader.ts",
   "license": "MIT",
   "dependencies": {
     "@noble/ciphers": "^1.0.0",
-    "@ungap/structured-clone": "^1.2.0",
-    "app-root-path": "^3.1.0",
     "archiver": "^7.0.1",
     "axios": "^1.3.6",
     "axios-retry": "^4.5.0",
     "discord.js": "^14.9.0",
-    "dotenv": "^16.0.3",
     "express": "^4.21.2",
     "memfs": "^4.2.0",
     "mime-types": "^3.0.0",
@@ -21,21 +18,23 @@
   "engines": {
     "bun": ">=1.0.0"
   },
-  "scripts": {
-    "start": "bun --no-warnings out/bootloader.js",
-    "boot": "tsc -p tsconfig.json && bun --no-warnings out/bootloader.js",
-    "build": "tsc -p tsconfig.json",
-    "test": "bun run build && bun --no-warnings out/tests/raw.spec.js",
-    "del": "rm -rf out"
-  },
   "devDependencies": {
     "@types/archiver": "^6.0.3",
+    "@types/bun": "^1.4.5",
     "@types/express": "^5.0.0",
     "@types/mime-types": "^2.1.1",
     "@types/node": "^18.16.1",
     "@types/object-hash": "^3.0.3",
-    "@types/ungap__structured-clone": "^0.3.0",
-    "typescript": "^5.0.4",
-    "uvu": "^0.5.6"
+    "typescript": "^5.0.4"
+  },
+  "scripts": {
+    "start": "bun bootloader.ts",
+    "boot": "bun bootloader.ts",
+    "dev": "bun --watch bootloader.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test",
+    "test:raw": "bun test tests/raw.spec.ts",
+    "test:http": "bun test tests/http.spec.ts",
+    "test:staging": "bun test tests/staging.spec.ts"
   }
 }

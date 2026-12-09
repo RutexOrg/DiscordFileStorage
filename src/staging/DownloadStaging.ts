@@ -24,7 +24,7 @@ import { IFile } from "../file/IFile.js";
  */
 export default class DownloadStaging {
     public constructor() {
-        // TODO: accept the same StagingOptions (folder, TTL, block size) as the upload staging.
+        // TODO: accept the same StagingOptions (folder, block size) as the upload staging.
     }
 
     public async init(): Promise<void> {

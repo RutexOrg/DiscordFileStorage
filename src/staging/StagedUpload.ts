@@ -2,11 +2,10 @@ import fs from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
 import { Readable, Writable } from "stream";
-import { createVFile, IFile } from "../file/IFile.js";
-import RangeSet from "./RangeSet.js";
+import { IFile } from "../file/IFile.js";
 import {
     IUploadHooks,
-    IUploadManifest,
+    IUploadSession,
     StagedUploadPhase,
     StagingOptions,
     UploadAbortedError,
@@ -14,7 +13,7 @@ import {
 } from "./types.js";
 import Log from "../Log.js";
 
-export type TerminalPhase = "committed" | "failed" | "aborted" | "orphaned";
+export type TerminalPhase = "committed" | "failed" | "aborted";
 
 export interface IStagedUploadArgs {
     id?: string;
@@ -38,16 +37,17 @@ export interface IStagedUploadArgs {
  * when the client is done and ends in exactly one terminal phase. Once terminal, nothing can be written to the
  * staged file and the flusher can no longer commit, which is what protects the file system from being
  * overridden by an upload that was cancelled, superseded or deleted a moment earlier.
+ *
+ * Every upload starts from scratch: there is no manifest and no resume of bytes left by an earlier attempt.
+ * The owner deletes the staged file as soon as the session becomes terminal, whatever the outcome.
  */
-export default class StagedUpload {
+export default class StagedUpload implements IUploadSession {
     public readonly id: string;
     public targetPath: string;
     public readonly declaredSize: number | null;
     public createdAt: number;
     public phase: StagedUploadPhase = "receiving";
     public abortReason?: Error;
-    public ranges = new RangeSet();
-    public lastAccessAt: number;
     /** Set once the client is done; null while the client is still sending. */
     public finalSize: number | null = null;
     /** The entry the provider flusher fills in (chunks and size). Published by the owner on commit. */
@@ -55,7 +55,8 @@ export default class StagedUpload {
     public hooks?: IUploadHooks;
 
     public readonly filePath: string;
-    public readonly manifestPath: string;
+    /** The complete body is on disk once sealed, so a GET can be served locally while the provider catches up. */
+    public readonly hasLocalCopy = true;
 
     /** Resolves with the terminal phase as soon as the upload can no longer change. */
     public readonly settled: Promise<StagedUploadPhase>;
@@ -68,15 +69,9 @@ export default class StagedUpload {
     private writePosition = 0;
     private idleTimer?: NodeJS.Timeout;
     private aborting = false;
-    private unreliable = false;
-    private released = false;
-    private manifestDirty = true;
-    /** A write is in flight: its result is not on disk yet, so callers must be able to wait for it. */
-    private manifestPending = false;
-    /** Serialises the manifest writes: concurrent callers (sweeper, seal, abort) share one temp file. */
-    private manifestChain: Promise<void> = Promise.resolve();
+    private releasePromise?: Promise<void>;
     private progressWaiters: Array<() => void> = [];
-    private terminalListeners: Array<(session: StagedUpload, error?: Error) => void> = [];
+    private terminalListeners: Array<(session: IUploadSession, error?: Error) => void> = [];
     private stopFlusher?: () => void;
     private settleResolve!: (phase: StagedUploadPhase) => void;
 
@@ -88,9 +83,7 @@ export default class StagedUpload {
         this.options = args.options;
         this.mapError = args.mapError ?? ((error) => error);
         this.createdAt = Date.now();
-        this.lastAccessAt = this.createdAt;
         this.filePath = path.join(args.options.directory, this.id + ".part");
-        this.manifestPath = path.join(args.options.directory, this.id + ".json");
         this.settled = new Promise((resolve) => {
             this.settleResolve = resolve;
         });
@@ -98,28 +91,6 @@ export default class StagedUpload {
 
     public static create(args: IStagedUploadArgs): StagedUpload {
         return new StagedUpload(args);
-    }
-
-    /**
-     * Rebuilds a session from a manifest left on disk by a previous process. Such a session is terminal
-     * (`orphaned`): it only exposes the bytes that are known to be on disk, for the search stub and the sweeper.
-     */
-    public static fromManifest(manifest: IUploadManifest, options: StagingOptions): StagedUpload {
-        const session = new StagedUpload({
-            id: manifest.id,
-            targetPath: manifest.targetPath,
-            declaredSize: manifest.declaredSize,
-            file: createVFile(path.parse(manifest.targetPath).base, 0, false),
-            options,
-        });
-        session.createdAt = manifest.createdAt;
-        session.lastAccessAt = manifest.lastAccessAt;
-        session.ranges = RangeSet.fromJSON(manifest.ranges);
-        session.writePosition = session.ranges.prefixLength;
-        session.finalSize = manifest.sealed ? manifest.finalSize ?? session.writePosition : null;
-        session.phase = "orphaned";
-        session.settleResolve("orphaned");
-        return session;
     }
 
     /* ----------------------------------------------------------------------------------------- */
@@ -153,11 +124,6 @@ export default class StagedUpload {
         return null;
     }
 
-    /** True when the staged bytes must not be reused (the local disk failed while writing them). */
-    public get dataUnreliable(): boolean {
-        return this.unreliable;
-    }
-
     public get hasWriterAttached(): boolean {
         return !!this.writer && !this.writer.destroyed;
     }
@@ -167,7 +133,7 @@ export default class StagedUpload {
         this.stopFlusher = stop;
     }
 
-    public onTerminal(listener: (session: StagedUpload, error?: Error) => void): void {
+    public onTerminal(listener: (session: IUploadSession, error?: Error) => void): void {
         this.terminalListeners.push(listener);
     }
 
@@ -222,43 +188,25 @@ export default class StagedUpload {
         return stream;
     }
 
-    /** Every access to the staged file goes through here so the sweeper can apply the "no access" rule. */
-    public touch(): void {
-        this.lastAccessAt = Date.now();
-    }
-
-    /**
-     * Closes the local handles without deleting the staged file or its manifest. Used on shutdown: the bytes
-     * stay on disk for the TTL (a later process can reuse them), but no descriptor is left for the garbage
-     * collector to complain about.
-     */
-    public async closeHandles(): Promise<void> {
-        this.clearIdleTimer();
-        const handle = this.writeHandle;
-        this.writeHandle = undefined;
-        const readers = [...this.readerHandles];
-        this.readerHandles.clear();
-        await Promise.all([
-            handle?.close().catch(() => undefined),
-            ...readers.map((reader) => reader.close().catch(() => undefined)),
-        ]);
-    }
-
-    /** Deletes the staged file and its manifest. Idempotent; safe to call while a reader is still closing. */
-    public async release(): Promise<void> {
-        this.released = true;
-        this.clearIdleTimer();
-        const handle = this.writeHandle;
-        this.writeHandle = undefined;
-        const readers = [...this.readerHandles];
-        this.readerHandles.clear();
-        await Promise.all([
-            handle?.close().catch(() => undefined),
-            ...readers.map((reader) => reader.close().catch(() => undefined)),
-        ]);
-        for (const file of [this.filePath, this.manifestPath, this.manifestPath + ".tmp"]) {
-            await fs.promises.rm(file, { force: true }).catch((err) => Log.error("[StagedUpload] Failed to remove " + file, err));
+    /** Deletes the staged file. Idempotent; safe to call while a reader is still closing. */
+    public release(): Promise<void> {
+        if (!this.releasePromise) {
+            this.releasePromise = this.deleteStagedFile();
         }
+        return this.releasePromise;
+    }
+
+    private async deleteStagedFile(): Promise<void> {
+        this.clearIdleTimer();
+        const handle = this.writeHandle;
+        this.writeHandle = undefined;
+        const readers = [...this.readerHandles];
+        this.readerHandles.clear();
+        await Promise.all([
+            handle?.close().catch(() => undefined),
+            ...readers.map((reader) => reader.close().catch(() => undefined)),
+        ]);
+        await fs.promises.rm(this.filePath, { force: true }).catch((err) => Log.error("[StagedUpload] Failed to remove " + this.filePath, err));
     }
 
     /* ----------------------------------------------------------------------------------------- */
@@ -328,16 +276,12 @@ export default class StagedUpload {
                 offset += bytesWritten;
             }
             this.writePosition = start + chunk.length;
-            this.ranges.add(start, this.writePosition);
-            this.manifestDirty = true;
-            this.touch();
             this.notifyProgress();
             callback();
         } catch (err) {
-            // The local disk failed: nothing in this file can be trusted anymore, so it is dropped right away
-            // instead of being kept for the TTL.
+            // The local disk failed: nothing in this file can be trusted anymore, so it is dropped right away.
             const error = err instanceof Error ? err : new Error(String(err));
-            this.abort(error, true);
+            this.abort(error);
             callback(this.mapError(error));
         }
     }
@@ -351,8 +295,6 @@ export default class StagedUpload {
         this.finalSize = this.writePosition;
         this.clearIdleTimer();
         this.notifyProgress();
-        this.manifestDirty = true;
-        this.persistManifestSafe();
     }
 
     /* ----------------------------------------------------------------------------------------- */
@@ -394,12 +336,11 @@ export default class StagedUpload {
      * upload of the same path, deleted, idle timeout, shutdown). Idempotent. Returns false when the session
      * was already terminal, i.e. when a commit had already won the race.
      */
-    public abort(reason: Error = new UploadAbortedError("Upload aborted: " + this.targetPath), discardData = false): boolean {
+    public abort(reason: Error = new UploadAbortedError("Upload aborted: " + this.targetPath)): boolean {
         if (this.isTerminal || this.aborting) {
             return false;
         }
         this.aborting = true;
-        this.unreliable = this.unreliable || discardData;
         Log.info("[StagedUpload] Aborting upload of " + this.targetPath + " | " + reason.message);
 
         this.stopFlusher?.();
@@ -424,11 +365,6 @@ export default class StagedUpload {
         this.clearIdleTimer();
         this.notifyProgress();
         this.settleResolve(phase);
-        if (phase !== "committed") {
-            // Kept on disk until the TTL expires, so the manifest must tell the next process what is in it.
-            this.manifestDirty = true;
-            this.persistManifestSafe();
-        }
         if (phase === "failed") {
             // The provider gave up while the client may still be sending: fail the request right away instead of
             // at its next write, so it never hangs waiting for a commit that cannot happen. A request that was
@@ -465,78 +401,6 @@ export default class StagedUpload {
             clearTimeout(this.idleTimer);
             this.idleTimer = undefined;
         }
-    }
-
-    /* ----------------------------------------------------------------------------------------- */
-    /* Housekeeping                                                                              */
-    /* ----------------------------------------------------------------------------------------- */
-
-    /**
-     * Writes the manifest if anything changed since the previous write. Safe to call on every sweep and from
-     * several places at once: the writes of one session run one after another (they share a temp file).
-     * The promise resolves once the manifest on disk describes the session as it is now, so awaiting it is
-     * also the way to wait for a write that another caller started.
-     */
-    public persistManifest(force = false): Promise<void> {
-        if (this.released) {
-            return Promise.resolve();
-        }
-        if (!force && !this.manifestDirty && !this.manifestPending) {
-            return Promise.resolve();
-        }
-        const next = this.manifestChain.then(() => this.writeManifest(force, 1));
-        this.manifestChain = next.catch(() => undefined);
-        return next;
-    }
-
-    private async writeManifest(force: boolean, attempt: number): Promise<void> {
-        if (this.released) {
-            return;
-        }
-        if (!force && !this.manifestDirty) {
-            return; // an earlier write in the chain already stored this very state
-        }
-        this.manifestDirty = false;
-        this.manifestPending = true;
-        const manifest: IUploadManifest = {
-            version: 1,
-            id: this.id,
-            targetPath: this.targetPath,
-            declaredSize: this.declaredSize,
-            createdAt: this.createdAt,
-            lastAccessAt: this.lastAccessAt,
-            sealed: this.sealed,
-            finalSize: this.finalSize,
-            ranges: this.ranges.toJSON(),
-        };
-        // Written to a temp file and renamed, so a crash never leaves a half-written manifest behind.
-        const tmpPath = this.manifestPath + ".tmp";
-        try {
-            await fs.promises.writeFile(tmpPath, JSON.stringify(manifest));
-            if (this.released) {
-                await fs.promises.rm(tmpPath, { force: true });
-                return;
-            }
-            await fs.promises.rename(tmpPath, this.manifestPath);
-        } catch (err) {
-            // `release()` ran while this write was in flight and removed the temp file: nothing to persist.
-            if (this.released) {
-                return;
-            }
-            this.manifestDirty = true;
-            // The temp file vanished while the session is alive (a cleanup mistook it for garbage): try once
-            // more, a manifest that is one write behind would misdescribe the partial to the next process.
-            if (attempt === 1 && (err as NodeJS.ErrnoException).code === "ENOENT" && !fs.existsSync(tmpPath)) {
-                return this.writeManifest(force, 2);
-            }
-            throw err;
-        } finally {
-            this.manifestPending = false;
-        }
-    }
-
-    private persistManifestSafe(): void {
-        this.persistManifest(true).catch((err) => Log.error("[StagedUpload] Failed to write manifest for " + this.targetPath, err));
     }
 
     public toDebugString(): string {

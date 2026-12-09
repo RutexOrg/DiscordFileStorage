@@ -1,26 +1,17 @@
-import dotenv from "dotenv";
-dotenv.config();
-
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import root from "app-root-path";
 import { Client, GatewayIntentBits } from "discord.js";
 import DICloudApp from "./src/DICloudApp.js";
 import type { StagingOptions } from "./src/staging/types.js";
 import WebdavServer, { ServerOptions } from "./src/webdav/WebdavServer.js";
 import DiscordWebdavFilesystemHandler from "./src/webdav/WebdavFileSystem.js";
 import { registerWebPanel } from "./src/web/WebPanel.js";
-import { getEnv, checkIfFileExists, readFileSyncOrUndefined, ensureStringLength, withResolvers } from "./src/helper/utils.js";
+import { getEnv, checkIfFileExists, readFileSyncOrUndefined, withResolvers } from "./src/helper/utils.js";
 import Log from "./src/Log.js";
 import { v2 as webdav } from "webdav-server/"
 import express from "express";
 
-
-
-process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = 0 as any;
-//Without it throws error: cause: Error [ERR_TLS_CERT_ALTNAME_INVALID]: Hostname/IP does not match certificate's altnames: Host: localhost. is not in the cert's altnames: DNS: ***
-// Idk how to fix it now, so let it be just disabled.
 
 
 export interface IUserRecord {
@@ -44,8 +35,8 @@ export interface IBootParams {
     saveToDisk: boolean;
 
     /** Upload staging overrides (tests use their own folder and short timings). */
+    stagingEnabled?: boolean;
     stagingDirectory?: string;
-    stagingTtlMs?: number;
     stagingFlushRetryDelayMs?: number;
     uploadIdleTimeoutMs?: number;
     zipConcurrency?: number;
@@ -68,11 +59,9 @@ function bootPrecheck(params: IBootParams): IBootParamsParsed {
             throw new Error("Please set the ENCRYPT_PASSWORD to your encryption password.");
         }
 
-        if (params.encryptPassword.length <= 0 && params.encryptPassword.length > 32) {
-            throw new Error("ENCRYPT_PASSWORD env variable is not in correct format. Please set it to a password between 1 and 32 characters. Current length: " + params.encryptPassword.length);
+        if (params.encryptPassword.length < 1 || params.encryptPassword.length > 128) {
+            throw new Error("ENCRYPT_PASSWORD env variable is not in correct format. Please set it to a password between 1 and 128 characters. Current length: " + params.encryptPassword.length);
         }
-
-        params.encryptPassword = ensureStringLength(params.encryptPassword, 32);
     }
 
     // regex: key:value,key:value,...
@@ -110,14 +99,14 @@ export async function boot(data: IBootParams): Promise<DICloudApp> {
 }
 
 export async function bootWithClient(client: Client, data: IBootParams): Promise<DICloudApp> {
-    console.log(`NodeJS version: ${process.version}`);
-    console.log("Starting DICloud...");
+    Log.info(`NodeJS version: ${process.version}`);
+    Log.info("Starting DICloud...");
     const params = bootPrecheck(data);
 
     const staging = Object.fromEntries(
         Object.entries({
+            enabled: params.stagingEnabled,
             directory: params.stagingDirectory,
-            ttlMs: params.stagingTtlMs,
             flushRetryDelayMs: params.stagingFlushRetryDelayMs,
             idleTimeoutMs: params.uploadIdleTimeoutMs,
         }).filter(([, value]) => value !== undefined),
@@ -153,29 +142,29 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         }
 
         if (params.enableHttps) {
-            console.log("Detected ENABLE_HTTPS env variable. Starting webdav server with https enabled.");
+            Log.info("Detected ENABLE_HTTPS env variable. Starting webdav server with https enabled.");
 
             // generate self-signed certificate: openssl req -x509 -newkey rsa:4096 -keyout privkey.pem -out cert.pem -days 365 -nodes
-            checkIfFileExists(root.resolve("/certs/privkey.pem"), false, "Please set ssl ./certs/privKey.pem or generate a self-signed certificate");
-            checkIfFileExists(root.resolve("/certs/cert.pem"), false, "Please set ssl ./certs/cert.pem or generate a self-signed certificate");
-            checkIfFileExists(root.resolve("/certs/chain.pem"), true, "If you have chain file, please set ssl ./certs/chain.pem or generate a self-signed certificate");
+            checkIfFileExists(path.join(process.cwd(), "certs", "privkey.pem"), false, "Please set ssl ./certs/privKey.pem or generate a self-signed certificate");
+            checkIfFileExists(path.join(process.cwd(), "certs", "cert.pem"), false, "Please set ssl ./certs/cert.pem or generate a self-signed certificate");
+            checkIfFileExists(path.join(process.cwd(), "certs", "chain.pem"), true, "If you have chain file, please set ssl ./certs/chain.pem or generate a self-signed certificate");
 
             serverLaunchOptions.https = {
-                key: readFileSyncOrUndefined(root.resolve("/certs/privkey.pem")),
-                cert: readFileSyncOrUndefined(root.resolve("/certs/cert.pem")),
-                ca: readFileSyncOrUndefined(root.resolve("/certs/chain.pem")),
+                key: readFileSyncOrUndefined(path.join(process.cwd(), "certs", "privkey.pem")),
+                cert: readFileSyncOrUndefined(path.join(process.cwd(), "certs", "cert.pem")),
+                ca: readFileSyncOrUndefined(path.join(process.cwd(), "certs", "chain.pem")),
             }
         }
 
 
         if (params.enableAuth) {
             if (params.users.length === 0) {
-                console.log("Please set the USERS to your users in format username:password,username:password or add at least one user.");
-                console.log("Adding default user: admin:admin");
+                Log.info("Please set the USERS to your users in format username:password,username:password or add at least one user.");
+                Log.info("Adding default user: admin:admin");
                 params.usersParsed.push({ username: "admin", password: "admin" });
             }
 
-            console.log("Detected AUTH env variable. Starting webdav server with auth enabled.");
+            Log.info("Detected AUTH env variable. Starting webdav server with auth enabled.");
             serverLaunchOptions.users = params.usersParsed;
 
             web.use((req, res, next) => {
@@ -259,8 +248,8 @@ export async function envBoot() {
     const saveTimeout = getEnv("SAVE_TIMEOUT", "Please set the SAVE_TIMEOUT to your save timeout in ms", "number", 2000) as number;
     const saveToDisk = getEnv("SAVE_TO_DISK", "Please set the SAVE_TO_DISK to true or false to enable saving to disk", "boolean", false) as boolean;
 
+    const stagingEnabled = getEnv("STAGING_ENABLED", "Enable the local upload staging area", "boolean", true) as boolean;
     const stagingDirectory = getEnv("STAGING_DIRECTORY", "Folder for staged upload files", "string", path.join(os.tmpdir(), "dicloud", "staging")) as string;
-    const stagingTtlMs = getEnv("STAGING_TTL_MS", "Staging TTL in ms", "number", 300000) as number;
     const zipConcurrency = getEnv("ZIP_CONCURRENCY", "Max concurrent streams while building a ZIP", "number", 5) as number;
 
     return await boot({
@@ -277,7 +266,7 @@ export async function envBoot() {
         saveTimeout,
         saveToDisk,
         stagingDirectory,
-        stagingTtlMs,
+        stagingEnabled,
         zipConcurrency,
         startWebdavServer: true,
     })

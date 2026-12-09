@@ -1,7 +1,4 @@
-import dotenv from "dotenv";
-dotenv.config();
-
-import * as assert from "uvu/assert";
+import { assert } from "./assert";
 
 import { boot, bootWithClient, envBoot } from "../bootloader.js";
 import DICloudApp from "../src/DICloudApp.js";
@@ -69,4 +66,3 @@ test("no unhandled rejections or uncaught exceptions in the raw suite", () => {
     assert.equal(uncaughtExceptions, []);
 });
 
-test.run();

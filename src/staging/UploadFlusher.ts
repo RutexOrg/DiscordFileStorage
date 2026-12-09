@@ -13,8 +13,8 @@ import { StagingOptions } from "./types.js";
  *
  * Failure handling: chunks that already reached the provider are handed back through `onDiscardChunks`
  * (they are deleted by the provider's deletion queue) and the flush is retried from byte 0 with a new
- * provider stream. When the retries are exhausted the session is marked `failed` and the owner rolls the
- * file system back; the staged file stays on disk until the TTL expires.
+ * provider stream. When the retries are exhausted the session is marked `failed`; the owner rolls the file
+ * system back and deletes the staged file.
  */
 export default class UploadFlusher {
     private stopped = false;

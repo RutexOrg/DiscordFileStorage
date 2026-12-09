@@ -29,7 +29,7 @@ export default class VolumeEx extends Volume {
             if (k === "created" || k === "modified") {
                 return new Date(v);
             }
-            if (k === "iv") {
+            if (k === "iv" || k === "salt") {
                 return new Uint8Array(Object.values(v));
             }
 
