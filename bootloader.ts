@@ -42,6 +42,9 @@ export interface IBootParams {
     uploadIdleTimeoutMs?: number;
     zipConcurrency?: number;
 
+    /** WebDAV mount path (without leading slash). Defaults to "dav". */
+    webdavPath?: string;
+
     /** TLS configuration. Values can be a file path or PEM content. */
     certsDir?: string;
     tlsKey?: string;
@@ -201,7 +204,7 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         const webdavServer = WebdavServer.createServer(serverLaunchOptions, app);
 
 
-        const relativePath = "dav";
+        const relativePath = (params.webdavPath || "dav").replace(/^\/+/, "");
         // No body parsers in front of WebDAV: express.json()/urlencoded() consume the request stream, so a
         // PUT whose body looks like JSON or a form would reach the file system empty or mangled.
         web.use(webdav.extensions.express("/" + relativePath, webdavServer));
@@ -273,6 +276,8 @@ export async function envBoot() {
     const stagingDirectory = getEnv("STAGING_DIRECTORY", "Folder for staged upload files", "string", path.join(os.tmpdir(), "dicloud", "staging")) as string;
     const zipConcurrency = getEnv("ZIP_CONCURRENCY", "Max concurrent streams while building a ZIP", "number", 3) as number;
 
+    const webdavPath = getEnv("WEBDAV_PATH", "WebDAV mount path (without leading slash)", "string", "dav") as string;
+
     const certsDir = getEnv("CERTS_DIR", "Directory with TLS cert files (privkey.pem, cert.pem, chain.pem)", "string", "") as string;
     const tlsKey = getEnv("TLS_KEY", "TLS private key (PEM content or path to file)", "string", "") as string;
     const tlsCert = getEnv("TLS_CERT", "TLS certificate (PEM content or path to file)", "string", "") as string;
@@ -294,6 +299,7 @@ export async function envBoot() {
         stagingDirectory,
         stagingEnabled,
         zipConcurrency,
+        webdavPath,
         certsDir: certsDir || undefined,
         tlsKey: tlsKey || undefined,
         tlsCert: tlsCert || undefined,
