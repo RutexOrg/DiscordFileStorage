@@ -7,6 +7,7 @@ import WebdavServer, { ServerOptions } from "./src/webdav/WebdavServer.js";
 import DiscordWebdavFilesystemHandler from "./src/webdav/WebdavFileSystem.js";
 import { registerWebPanel } from "./src/web/WebPanel.js";
 import { getEnv, loadTlsOptions } from "./src/helper/utils.js";
+import { reportOrphanedAttachments } from "./src/cleanup/OrphanedAttachments.js";
 import Log from "./src/Log.js";
 import { v2 as webdav } from "webdav-server/"
 import express from "express";
@@ -52,6 +53,14 @@ export interface IBootParams {
     tlsKey?: string;
     tlsCert?: string;
     tlsChain?: string;
+
+    /**
+     * Maintenance boot (`--clean`): load the file index, scan the files channel for leftover attachments and
+     * skip WebDAV, the web panel, the staging area and the deletion ticker.
+     */
+    clean?: boolean;
+    /** With `clean`, actually delete the orphaned attachments instead of only printing them (`--confirm-remove`). */
+    cleanConfirmRemove?: boolean;
 }
 
 export interface IBootParamsParsed extends IBootParams {
@@ -148,6 +157,20 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 
     Log.info("Logging in...");
     await app.login(params.token);
+
+    if (params.clean) {
+        Log.info("Clean mode: WebDAV, the web panel and uploads will not start.");
+        try {
+            await app.initCleanup();
+            await reportOrphanedAttachments(app, { remove: params.cleanConfirmRemove });
+        } catch (err) {
+            // A failed clean boot must still release the gateway, otherwise the CLI would never exit.
+            await app.shutdown();
+            throw err;
+        }
+        return app;
+    }
+
     await app.init();
 
     if (params.startWebdavServer) {
@@ -262,6 +285,11 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 
 export async function envBoot() {
     const stagingUseRamFs = process.argv.includes("--use-ram-fs");
+    const clean = process.argv.includes("--clean");
+    const confirmRemove = process.argv.includes("--confirm-remove");
+    if (confirmRemove && !clean) {
+        Log.warn("--confirm-remove only has an effect together with --clean; nothing will be deleted.");
+    }
     const token = getEnv("TOKEN", "Please set the TOKEN to your bot token");
     const guildId = getEnv("GUILD_ID", "Please set the GUILD_ID to your guild id");
     const filesChannelName = getEnv("FILES_CHANNEL", "Please set the FILES_CHANNEL to your files channel name", "string", "files");
@@ -291,7 +319,7 @@ export async function envBoot() {
     const tlsCert = getEnv("TLS_CERT", "TLS certificate (PEM content or path to file)", "string", "") as string;
     const tlsChain = getEnv("TLS_CHAIN", "TLS CA chain (PEM content or path to file, optional)", "string", "") as string;
 
-    return await boot({
+    const app = await boot({
         token,
         guildId,
         filesChannelName,
@@ -313,9 +341,18 @@ export async function envBoot() {
         tlsKey: tlsKey || undefined,
         tlsCert: tlsCert || undefined,
         tlsChain: tlsChain || undefined,
-        startWebdavServer: true,
-    })
+        startWebdavServer: !clean,
+        clean,
+        cleanConfirmRemove: clean && confirmRemove,
+    });
 
+    if (clean) {
+        // The scan is synchronous from the caller's point of view: release the gateway and exit afterwards.
+        await app.shutdown();
+        process.exit(0);
+    }
+
+    return app;
 }
 
 

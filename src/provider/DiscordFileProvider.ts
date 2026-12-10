@@ -212,12 +212,18 @@ export default class DiscordFileProvider extends BaseProvider {
             const info = this.deletionQueue.shift()!;
             const channel = this.client.getDiscordClient().channels.cache.get(info.channel) as TextChannel;
 
+            Log.info(
+                "[provider] Deleting message " + info.message + " in channel " + info.channel +
+                " (" + this.deletionQueue.length + " left in queue)",
+            );
+
             if (!channel) {
                 Log.error("Failed to find channel: " + info.channel);
                 return;
             }
             try {
                 await channel.messages.delete(info.message);
+                Log.info("[provider] Deleted message " + info.message + " in channel " + info.channel);
             } catch (e) {
                 Log.error(e);
                 Log.error("Failed to delete message: " + info.message + " in channel: " + info.channel);

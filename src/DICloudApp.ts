@@ -83,6 +83,8 @@ export default class DICloudApp {
     private readonly shutdownGraceMs = 10_000;
 
     private shutdownPromise?: Promise<void>;
+    /** Set by `initCleanup()`: a read-only boot must not write the metadata back on shutdown. */
+    private cleanupMode = false;
 
     constructor(options: DICloudAppOptions, guildId: string) {
         this.discordClient = options.discordClient ?? new Client(options);
@@ -160,10 +162,26 @@ export default class DICloudApp {
     }
 
     /**
+     * Loads the guild, the file channels and the metadata without starting the WebDAV server, the web panel,
+     * the upload staging area or the deletion ticker. Used by `--clean`, which only inspects the files channel.
+     * Missing channels are not created: a read-only boot must not change the Discord server.
+     */
+    public async initCleanup() {
+        this.cleanupMode = true;
+        Log.info("Initializing DICloud for cleanup...");
+        await this.waitForReady();
+        Log.info("Client authenticated...")
+        await this.preload(false);
+        await this.loadFiles(false);
+        Log.info("DICloud initialized for cleanup, files loaded: ", Object.keys(this.fs.toJSON()).length);
+    }
+
+    /**
      * Should be called after the bot is ready.
      * Preloads required data and starts the tick interval.
+     * @param createMissingChannels create the metadata/files channels when they are absent (normal boot only).
      */
-    private async preload() {
+    private async preload(createMissingChannels = true) {
         Log.info("Fetching guilds...");
         await this.discordClient.guilds.fetch();
 
@@ -182,31 +200,44 @@ export default class DICloudApp {
         await this.guild.channels.fetch();
         let channels = this.guild.channels.cache.filter(channel => channel.type == ChannelType.GuildText);
 
-        let wasChannelCreated = false; // using for caching
-        for (const channel of this.createChannels) {
-            if (!channels.some(c => c.name == channel)) {
-                Log.info("Creating channel: " + channel);
-                await this.guild.channels.create({
-                    name: channel,
-                    type: ChannelType.GuildText,
-                });
-                wasChannelCreated = true;
+        if (createMissingChannels) {
+            let wasChannelCreated = false; // using for caching
+            for (const channel of this.createChannels) {
+                if (!channels.some(c => c.name == channel)) {
+                    Log.info("Creating channel: " + channel);
+                    await this.guild.channels.create({
+                        name: channel,
+                        type: ChannelType.GuildText,
+                    });
+                    wasChannelCreated = true;
+                }
             }
-        }
 
-        // Caching again, because we created new ones
-        if(wasChannelCreated) {
-            await this.guild.channels.fetch();
-            channels = this.guild.channels.cache.filter(channel => channel.type == ChannelType.GuildText);
+            // Caching again, because we created new ones
+            if(wasChannelCreated) {
+                await this.guild.channels.fetch();
+                channels = this.guild.channels.cache.filter(channel => channel.type == ChannelType.GuildText);
+            }
         }
 
         this.metaChannel = channels.find(channel => channel.name == this.metaChannelName) as TextChannel
         this.filesChannel = channels.find(channel => channel.name == this.filesChannelId) as TextChannel;
 
-        this.tickInterval = setInterval(() => {
-            this.tick();
-        }, this.tickIntervalTime);
+        if (!this.metaChannel) {
+            printAndExit("Metadata channel not found: " + this.metaChannelName);
+        }
+        if (!this.filesChannel && createMissingChannels) {
+            printAndExit("Files channel not found: " + this.filesChannelId);
+        }
+        if (!this.filesChannel) {
+            Log.warn("Files channel not found, there is nothing to clean: " + this.filesChannelId);
+        }
 
+        if (createMissingChannels) {
+            this.tickInterval = setInterval(() => {
+                this.tick();
+            }, this.tickIntervalTime);
+        }
     }
 
     
@@ -237,12 +268,18 @@ export default class DICloudApp {
     }
 
 
-    private async loadFiles() {
+    private async loadFiles(createIfMissing = true) {
         const messages = await this.getAllMessages(this.getMetadataChannel().id);
         let message; // meta message
 
-        // check if there is a message with the metadata info. If not, create one.
+        // check if there is a message with the metadata info. If not, create one (normal boot only).
         if (messages.length == 0) { // no messages
+            if (!createIfMissing) {
+                throw new Error(
+                    "No metadata message found in the metadata channel (" + this.metaChannelName + "). " +
+                    "Refusing to clean: without the file index every attachment would look orphaned.",
+                );
+            }
             message = await this.getMetadataChannel().send({
                 files: [{
                     attachment: Buffer.from("{}"), // empty json file
@@ -284,7 +321,9 @@ export default class DICloudApp {
                     this.fs = VolumeEx.fromJSON(data as any);
                     this.metadataMessage = message;
                     Log.info("Loaded metadata from the local backup at " + backupPath + "; the Discord copy will be repaired on the next save.");
-                    this.markForUpload();
+                    if (!this.cleanupMode) {
+                        this.markForUpload();
+                    }
                     return;
                 } catch (backupErr) {
                     Log.error("Local backup could not be parsed either", backupErr);
@@ -450,11 +489,15 @@ export default class DICloudApp {
 
         await this.staging.stop(this.shutdownGraceMs);
         await this.downloadStaging.stop();
-        try {
-            await this.saveFiles(false, saveToDfive);
-        } catch (err) {
-            // The save already wrote its fallback copy to the disk; finish the shutdown anyway.
-            Log.error("Metadata was not saved to Discord during shutdown", err);
+        if (this.cleanupMode) {
+            Log.info("Cleanup mode: metadata is left untouched.");
+        } else {
+            try {
+                await this.saveFiles(false, saveToDfive);
+            } catch (err) {
+                // The save already wrote its fallback copy to the disk; finish the shutdown anyway.
+                Log.error("Metadata was not saved to Discord during shutdown", err);
+            }
         }
         await this.discordClient.destroy();
         if (DICloudApp.instance === this) {

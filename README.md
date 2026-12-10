@@ -63,8 +63,23 @@ __If you dont have opportunity to use .env file, you can set environment variabl
 Other useful commands (all run with Bun):
 - ``bun run start`` – start the bot from ``bootloader.ts``.
 - ``bun run dev`` – restart on change.
+- ``bun run clean`` (or ``bun run boot -- --clean``) – load the file index without starting WebDAV/web panel and print file attachments that no file references.
+- ``bun run clean:remove`` (or ``bun run boot -- --clean --confirm-remove``) – same, but also delete the orphaned attachments from Discord.
 - ``bun run test`` (or ``bun test``) – run the test suites with Bun's built-in runner.
 - ``bun run test:raw`` / ``test:http`` / ``test:staging`` – run a single suite.
+
+## Cleanup of leftover attachments
+If the server stops in the middle of an upload or while chunks of a deleted file are still being removed, the files channel can keep attachments that no file references anymore. The cleanup boot loads the metadata and scans the files channel for them:
+
+```bash
+bun run clean
+```
+
+It does not start WebDAV, the web panel, the upload staging area or the deletion ticker, and it never writes the metadata. By default it only prints the orphaned attachment names (dry run). Add ``--confirm-remove`` to also delete the messages that hold them from the files channel:
+
+```bash
+bun run clean:remove
+```
 
 ## TLS
 To enable HTTPS, set ``ENABLE_HTTPS=true``. Certificate loading:
