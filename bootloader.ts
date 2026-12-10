@@ -213,9 +213,14 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         registerWebPanel(app, web, relativePath, params.zipConcurrency);
 
         await new Promise<void>((resolve, reject) => {
+            const ONE_HOUR_MS = 60 * 60 * 1000;
             let httpServer: HttpServer;
             if (tlsOptions) {
                 httpServer = https.createServer(tlsOptions, web) as HttpServer;
+                // Raise the default 5-minute request timeout (and the related headers timeout) so long
+                // uploads/downloads are not aborted mid-transfer.
+                httpServer.requestTimeout = ONE_HOUR_MS;
+                httpServer.headersTimeout = ONE_HOUR_MS;
                 httpServer.listen(params.webdavPort, () => {
                     Log.info("WebDAV server started at port", params.webdavPort);
                     app.setHttpServer(httpServer);
@@ -231,6 +236,8 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
                 }).on("error", (err: Error) => {
                     reject(err);
                 }) as HttpServer;
+                httpServer.requestTimeout = ONE_HOUR_MS;
+                httpServer.headersTimeout = ONE_HOUR_MS;
             }
         });
 
