@@ -124,7 +124,7 @@ export async function scanOrphanedAttachments(app: DICloudApp): Promise<IOrphanS
 }
 
 export interface IOrphanReportOptions {
-    /** Delete the reported messages from the provider (`--confirm-remove`). */
+    /** Delete the reported messages from the provider (`--confirm-clean`). */
     remove?: boolean;
 }
 

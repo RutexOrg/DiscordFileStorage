@@ -61,12 +61,12 @@ __If you dont have opportunity to use .env file, you can set environment variabl
 5. To run the bot, run ``bun run boot`` (or ``bun run start``). Bun runs the TypeScript sources directly, so no build step is required. Add ``--use-ram-fs`` to ignore the disk-vs-RAM staging preference and stage on whichever candidate has the most free space.
 
 Other useful commands (all run with Bun):
-- ``bun run start`` – start the bot from ``bootloader.ts``.
-- ``bun run dev`` – restart on change.
-- ``bun run clean`` (or ``bun run boot -- --clean``) – load the file index without starting WebDAV/web panel and print file attachments that no file references.
-- ``bun run clean:remove`` (or ``bun run boot -- --clean --confirm-remove``) – same, but also delete the orphaned attachments from Discord.
-- ``bun run test`` (or ``bun test``) – run the test suites with Bun's built-in runner.
-- ``bun run test:raw`` / ``test:http`` / ``test:staging`` – run a single suite.
+- ``bun start`` – start the bot from ``bootloader.ts``.
+- ``bun dev`` – restart on change.
+- ``bun clean`` (or ``bun run boot -- --clean``) – load the file index without starting WebDAV/web panel and print file attachments that no file references.
+- ``bun clean:confirm`` (or ``bun run boot -- --clean --confirm-clean``) – same, but also delete the orphaned attachments from Discord.
+- ``bun test`` – run the test suites with Bun's built-in runner.
+- ``bun test:raw`` / ``test:http`` / ``test:staging`` – run a single suite.
 
 ## Cleanup of leftover attachments
 If the server stops in the middle of an upload or while chunks of a deleted file are still being removed, the files channel can keep attachments that no file references anymore. The cleanup boot loads the metadata and scans the files channel for them:
@@ -75,10 +75,10 @@ If the server stops in the middle of an upload or while chunks of a deleted file
 bun run clean
 ```
 
-It does not start WebDAV, the web panel, the upload staging area or the deletion ticker, and it never writes the metadata. By default it only prints the orphaned attachment names (dry run). Add ``--confirm-remove`` to also delete the messages that hold them from the files channel:
+It does not start WebDAV, the web panel, the upload staging area or the deletion ticker, and it never writes the metadata. By default it only prints the orphaned attachment names (dry run). Add ``--confirm-clean`` to also delete the messages that hold them from the files channel:
 
 ```bash
-bun run clean:remove
+bun run clean:confirm
 ```
 
 ## TLS
@@ -133,9 +133,6 @@ http://localhost:3000/dav
 Windows explorer will support webdav out of the box. You can now [add windows network drive](https://www.maketecheasier.com/map-webdav-drive-windows10/) to http://localhost:3000/dav and use DICloud as a regular drive. 
 Or, just use any client you want.
 
-# Limitations
-
-Uploads are streamed: the WebDAV staging folder writes the body straight in provider format (encrypted when encryption is enabled) and the provider uploads that same file while it is still being received. Each Discord chunk is assembled in one ~10 MB memory buffer and sent directly, so no second temporary file is written and upload memory does not grow with the file size. The staging folder is picked by free space with a strong disk preference, so a RAM-backed tmpfs is used mainly when disk candidates are tight; ``--use-ram-fs`` removes that preference. Downloads are streamed from Discord as well, although the runtime can still retain some buffers. Very low memory devices are still not the primary target.
 
 # Known issues
 

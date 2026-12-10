@@ -140,7 +140,7 @@ test("--clean boots without WebDAV/staging, finds leftovers and leaves the metad
     assert.ok(discord.getMessage(filesChannel.id, orphan.id));
 });
 
-test("--clean --confirm-remove deletes the orphaned messages from the provider", async () => {
+test("--clean --confirm-clean deletes the orphaned messages from the provider", async () => {
     const { handle, filesChannel, orphan } = await seedCleanupDiscord();
     const { discord } = handle;
 
@@ -150,7 +150,7 @@ test("--clean --confirm-remove deletes the orphaned messages from the provider",
     try {
         app = await bootWithClient(handle.client, {
             ...cleanBootParams(stagingDirectory),
-            cleanConfirmRemove: true,
+            cleanConfirm: true,
         });
 
         assert.is(app.getStaging().isAvailable(), false);

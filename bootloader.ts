@@ -59,8 +59,8 @@ export interface IBootParams {
      * skip WebDAV, the web panel, the staging area and the deletion ticker.
      */
     clean?: boolean;
-    /** With `clean`, actually delete the orphaned attachments instead of only printing them (`--confirm-remove`). */
-    cleanConfirmRemove?: boolean;
+    /** With `clean`, actually delete the orphaned attachments instead of only printing them (`--confirm-clean`). */
+    cleanConfirm?: boolean;
 }
 
 export interface IBootParamsParsed extends IBootParams {
@@ -162,7 +162,7 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         Log.info("Clean mode: WebDAV, the web panel and uploads will not start.");
         try {
             await app.initCleanup();
-            await reportOrphanedAttachments(app, { remove: params.cleanConfirmRemove });
+            await reportOrphanedAttachments(app, { remove: params.cleanConfirm });
         } catch (err) {
             // A failed clean boot must still release the gateway, otherwise the CLI would never exit.
             await app.shutdown();
@@ -286,9 +286,9 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 export async function envBoot() {
     const stagingUseRamFs = process.argv.includes("--use-ram-fs");
     const clean = process.argv.includes("--clean");
-    const confirmRemove = process.argv.includes("--confirm-remove");
-    if (confirmRemove && !clean) {
-        Log.warn("--confirm-remove only has an effect together with --clean; nothing will be deleted.");
+    const confirmClean = process.argv.includes("--confirm-clean");
+    if (confirmClean && !clean) {
+        Log.warn("--confirm-clean only has an effect together with --clean; nothing will be deleted.");
     }
     const token = getEnv("TOKEN", "Please set the TOKEN to your bot token");
     const guildId = getEnv("GUILD_ID", "Please set the GUILD_ID to your guild id");
@@ -343,7 +343,7 @@ export async function envBoot() {
         tlsChain: tlsChain || undefined,
         startWebdavServer: !clean,
         clean,
-        cleanConfirmRemove: clean && confirmRemove,
+        cleanConfirm: clean && confirmClean,
     });
 
     if (clean) {

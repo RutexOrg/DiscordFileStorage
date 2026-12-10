@@ -31,7 +31,7 @@
     "start": "bun bootloader.ts",
     "boot": "bun bootloader.ts",
     "clean": "bun bootloader.ts --clean",
-    "clean:remove": "bun bootloader.ts --clean --confirm-remove",
+    "clean:confirm": "bun bootloader.ts --clean --confirm-clean",
     "dev": "bun --watch bootloader.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test",
