@@ -145,7 +145,7 @@ For now no other solution for this, sorry.
 
 # Contributing
 
-Feel free to  create a issue or pull request.
+Feel free to create a issue or pull request.
 
 # Disclaimer
 I am not responsible for any consequences, data loss, damage, law violations or any other issues that may arise from using this software.
