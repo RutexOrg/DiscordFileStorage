@@ -149,11 +149,9 @@ For now no other solution for this, sorry.
 
 # Contributing
 
-Just create a issue or pull request. I will be happy to see any feedback or help.
+Feel free to  create a issue or pull request.
 
 # Disclaimer
 I am not responsible for any consequences, data loss, damage, law violations or any other issues that may arise from using this software.
 
-The software (probably) violates Discord's terms of service, so use it at your own risk.
-
-USE IT AT YOUR OWN RISK.
+The software violates Discord's terms of service, so USE IT AT YOUR OWN RISK.
