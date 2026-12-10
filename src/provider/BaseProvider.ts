@@ -15,8 +15,16 @@ export interface IDelayedDeletionEntry {
 }
 
 export default abstract class BaseProvider {
+    private static readonly KEY_CACHE_LIMIT = 64;
+
     private _app: DICloudApp;
     private fileDeletionQueue: Array<IDelayedDeletionEntry> = [];
+    /**
+     * Derived scrypt keys by salt. A file keeps one salt, so the same key is needed by its upload, later
+     * downloads and server-side copies; caching it avoids paying for scrypt (and its transient ~16 MiB
+     * allocation) again. Only the 32-byte keys are kept, never the password or any file content.
+     */
+    private readonly keyCache = new Map<string, Uint8Array>();
 
     public constructor(app: DICloudApp) {
         this._app = app;
@@ -44,8 +52,33 @@ export default abstract class BaseProvider {
             const key = utf8ToBytes(ensureStringLength(password, 32));
             return gcm(key, iv);
         }
-        const key = scryptSync(password, Buffer.from(salt), 32);
-        return gcm(new Uint8Array(key), iv);
+        return gcm(new Uint8Array(this.deriveKey(password, salt)), iv);
+    }
+
+    /**
+     * Derives the AES key with scrypt, memoized by salt for the lifetime of this provider (one password).
+     * The cache is bounded and stores only 32-byte keys; the KDF parameters are unchanged, so files stay
+     * compatible with every existing reader/writer.
+     */
+    private deriveKey(password: string, salt: Uint8Array): Uint8Array {
+        const cacheKey = Buffer.from(salt).toString("base64");
+        const cached = this.keyCache.get(cacheKey);
+        if (cached) {
+            // Simple LRU: refresh the entry so long-lived files are not evicted by a burst of new ones.
+            this.keyCache.delete(cacheKey);
+            this.keyCache.set(cacheKey, cached);
+            return cached;
+        }
+
+        const key = new Uint8Array(scryptSync(password, Buffer.from(salt), 32));
+        this.keyCache.set(cacheKey, key);
+        if (this.keyCache.size > BaseProvider.KEY_CACHE_LIMIT) {
+            const oldest = this.keyCache.keys().next().value;
+            if (oldest !== undefined) {
+                this.keyCache.delete(oldest);
+            }
+        }
+        return key;
     }
 
     private async createReadStreamWithDecryption(file: IFile): Promise<Readable> {
@@ -187,7 +220,14 @@ export default abstract class BaseProvider {
                 Log.info("[BaseProvider] final() Finalizing upload.");
                 try {
                     if (buffer.size > 0) {
-                        await this.writeToRaw(rawWriteStream, cipher.encrypt(buffer.flushAndDestory()), getError);
+                        // `flush()` returns a view into the internal buffer. `destroy()` drops the
+                        // MutableBuffer's reference, but the view keeps the backing store alive until the
+                        // cipher has read it, so this avoids the extra full-size copy `flushAndDestory()` made.
+                        const plaintext = buffer.flush();
+                        buffer.destroy();
+                        await this.writeToRaw(rawWriteStream, cipher.encrypt(plaintext), getError);
+                    } else {
+                        buffer.destroy();
                     }
                     rawWriteStream.end();
                     await writeStreamAwaiter.promise; // we have to wait for rawWriteStream to finish, otherwise client will close connection too early thinking that upload is finished

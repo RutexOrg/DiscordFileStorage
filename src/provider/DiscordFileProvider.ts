@@ -69,7 +69,10 @@ export default class DiscordFileProvider extends BaseProvider {
 
         const channel = this.client.getFilesChannel();
         let chunkId = 1;
-        let chunkBuffer = new MutableBuffer();
+        // Reserve the maximum record up front. Growing a 10 MiB buffer from the MutableBuffer default of
+        // 1 KiB means one reallocation-and-copy per read block (O(n²) copying for every chunk); the buffer
+        // is reused for all chunks of this upload instead.
+        let chunkBuffer = new MutableBuffer(MAX_CHUNK_SIZE, 1024 * 1024);
         let totalFileSize = 0;
         let abandoned = false;
         const isAbandoned = () => abandoned;
@@ -83,8 +86,8 @@ export default class DiscordFileProvider extends BaseProvider {
                             const slice = chunk.slice(0, left);
                             chunkBuffer.write(slice, encoding);
                             await this.uploadChunkToDiscord(chunkBuffer, chunkId, channel, file, isAbandoned);
-                            chunkBuffer.destroy();
-                            chunkBuffer = new MutableBuffer();
+                            // The send has completed, so the buffer it was given is no longer needed. Keep
+                            // its capacity (uploadChunkToDiscord flushed it) and start the next chunk in it.
                             chunkBuffer.write(chunk.slice(left), encoding);
                             chunkId++;
                         } else {
@@ -102,8 +105,8 @@ export default class DiscordFileProvider extends BaseProvider {
                 try {
                     if (chunkBuffer.size > 0) {
                         await this.uploadChunkToDiscord(chunkBuffer, chunkId, channel, file, isAbandoned);
-                        chunkBuffer.destroy();
                     }
+                    chunkBuffer.destroy();
                     file.size = totalFileSize;
                     callback();
                 } catch (err) {
