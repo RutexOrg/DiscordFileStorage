@@ -14,7 +14,6 @@ import https from "node:https";
 import type { Server as HttpServer } from "node:http";
 
 
-
 export interface IUserRecord {
     username: string;
     password: string;
@@ -58,6 +57,9 @@ export interface IBootParams {
 export interface IBootParamsParsed extends IBootParams {
     usersParsed: IUserRecord[];
 }
+
+export const REQUEST_TIMEOUT_MS = 60 * 60 * 1000 * 24; // 24 hours timeout - for long going uploads?
+
 
 /**
  * Checks if the params are correct and in correct format. Function mutates the params object. Throws error if the params are not correct.
@@ -167,7 +169,6 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         }
 
 
-        // Lightweight health check (no auth required). Reflects whether the file system is loaded.
         web.get("/health", (_req, res) => {
             const ready = !!app.getFs();
             res.status(ready ? 200 : 503).json({ status: ready ? "ok" : "loading" });
@@ -210,22 +211,16 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 
 
         const relativePath = (params.webdavPath || "dav").replace(/^\/+/, "");
-        // No body parsers in front of WebDAV: express.json()/urlencoded() consume the request stream, so a
-        // PUT whose body looks like JSON or a form would reach the file system empty or mangled.
         web.use(webdav.extensions.express("/" + relativePath, webdavServer));
 
-        // Web file browser + on-demand ZIP download (moved out of this file).
         registerWebPanel(app, web, relativePath, params.zipConcurrency);
 
         await new Promise<void>((resolve, reject) => {
-            const ONE_HOUR_MS = 60 * 60 * 1000;
             let httpServer: HttpServer;
             if (tlsOptions) {
                 httpServer = https.createServer(tlsOptions, web) as HttpServer;
-                // Raise the default 5-minute request timeout (and the related headers timeout) so long
-                // uploads/downloads are not aborted mid-transfer.
-                httpServer.requestTimeout = ONE_HOUR_MS;
-                httpServer.headersTimeout = ONE_HOUR_MS;
+                httpServer.requestTimeout = REQUEST_TIMEOUT_MS;
+                httpServer.headersTimeout = REQUEST_TIMEOUT_MS;
                 httpServer.listen(params.webdavPort, () => {
                     Log.info("WebDAV server started at port", params.webdavPort);
                     app.setHttpServer(httpServer);
@@ -241,8 +236,8 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
                 }).on("error", (err: Error) => {
                     reject(err);
                 }) as HttpServer;
-                httpServer.requestTimeout = ONE_HOUR_MS;
-                httpServer.headersTimeout = ONE_HOUR_MS;
+                httpServer.requestTimeout = REQUEST_TIMEOUT_MS;
+                httpServer.headersTimeout = REQUEST_TIMEOUT_MS;
             }
         });
 
