@@ -3,6 +3,7 @@ import path from "path";
 import { randomUUID } from "crypto";
 import { Readable, Writable } from "stream";
 import { IFile } from "../file/IFile.js";
+import type { IStagedCipher } from "../provider/BaseProvider.js";
 import {
     IUploadHooks,
     IUploadSession,
@@ -21,6 +22,11 @@ export interface IStagedUploadArgs {
     declaredSize: number | null;
     file: IFile;
     options: StagingOptions;
+    /**
+     * Byte transform of the staged file. With encryption enabled the writer stores provider-ready ciphertext
+     * instead of plaintext, so flushing the file is a pure read and the provider does not encrypt it again.
+     */
+    cipher?: IStagedCipher;
     /** Translates a local disk error into the error the client should see. */
     mapError?: (error: Error) => Error;
 }
@@ -62,11 +68,15 @@ export default class StagedUpload implements IUploadSession {
     public readonly settled: Promise<StagedUploadPhase>;
 
     private readonly options: StagingOptions;
+    private readonly cipher?: IStagedCipher;
     private readonly mapError: (error: Error) => Error;
     private writeHandle?: fs.promises.FileHandle;
     private readonly readerHandles = new Set<fs.promises.FileHandle>();
     private writer?: Writable;
+    /** Bytes stored on disk: provider-ready ciphertext when encryption is enabled. */
     private writePosition = 0;
+    /** Bytes received from the client: always plaintext (this is what `finalSize` and `visibleSize` mean). */
+    private receivedPosition = 0;
     private idleTimer?: NodeJS.Timeout;
     private aborting = false;
     private releasePromise?: Promise<void>;
@@ -81,6 +91,7 @@ export default class StagedUpload implements IUploadSession {
         this.declaredSize = args.declaredSize;
         this.file = args.file;
         this.options = args.options;
+        this.cipher = args.cipher;
         this.mapError = args.mapError ?? ((error) => error);
         this.createdAt = Date.now();
         this.filePath = path.join(args.options.directory, this.id + ".part");
@@ -108,6 +119,11 @@ export default class StagedUpload implements IUploadSession {
     /** Bytes the flusher is allowed to read. For a sequential upload this is always a prefix of the file. */
     public get committedBytes(): number {
         return this.writePosition;
+    }
+
+    /** Plaintext bytes received from the client; differs from {@link committedBytes} when encryption adds tags. */
+    public get receivedBytes(): number {
+        return this.receivedPosition;
     }
 
     /**
@@ -162,9 +178,11 @@ export default class StagedUpload implements IUploadSession {
      * A read stream over the complete staged file, used to answer a WebDAV GET while the provider flush is
      * still running. Only valid once the client is done (`sealed`): before that the file is a prefix.
      *
-     * The handle is deliberately not one of `readerHandles`: a commit removes the staged file while this
-     * stream may still be delivering it, and `release()` closes the flusher's handles. The open descriptor
-     * keeps the data readable (on POSIX) until the stream ends or is destroyed.
+     * When encryption is enabled the file holds provider-ready ciphertext, so the stream is decrypted on the
+     * fly; the client still receives the plaintext it uploaded. The handle is deliberately not one of
+     * `readerHandles`: a commit removes the staged file while this stream may still be delivering it, and
+     * `release()` closes the flusher's handles. The open descriptor keeps the data readable (on POSIX) until
+     * the stream ends or is destroyed.
      */
     public async createCompleteReadStream(): Promise<Readable> {
         if (!this.sealed || this.finalSize === null) {
@@ -176,7 +194,7 @@ export default class StagedUpload implements IUploadSession {
         const handle = await fs.promises.open(this.filePath, "r");
         const stream = handle.createReadStream({
             start: 0,
-            end: this.finalSize - 1,
+            end: this.writePosition - 1,
             autoClose: true,
             highWaterMark: this.options.readBlockSize,
         });
@@ -185,7 +203,7 @@ export default class StagedUpload implements IUploadSession {
         stream.once("close", () => {
             handle.close().catch(() => undefined);
         });
-        return stream;
+        return this.cipher ? this.cipher.decrypt(stream) : stream;
     }
 
     /** Deletes the staged file. Idempotent; safe to call while a reader is still closing. */
@@ -232,8 +250,10 @@ export default class StagedUpload implements IUploadSession {
                 session.writeChunk(chunk, callback);
             },
             final: (callback) => {
-                session.seal();
-                callback();
+                session.seal().then(
+                    () => callback(),
+                    (err) => callback(err instanceof Error ? err : new Error(String(err))),
+                );
             },
             destroy: (error, callback) => {
                 // Destroyed before `final()` ran: the request is gone (closed socket, failed write, our own abort).
@@ -250,6 +270,25 @@ export default class StagedUpload implements IUploadSession {
         return writer;
     }
 
+    /** Appends provider-ready bytes to the staged file. */
+    private async appendToDisk(pieces: Uint8Array[]): Promise<void> {
+        const handle = this.writeHandle;
+        if (!handle) {
+            throw new Error("Staged file is not open: " + this.filePath);
+        }
+        for (const piece of pieces) {
+            let offset = 0;
+            while (offset < piece.length) {
+                const { bytesWritten } = await handle.write(piece, offset, piece.length - offset, this.writePosition + offset);
+                if (bytesWritten <= 0) {
+                    throw new Error("Could not write to the staged file (0 bytes written): " + this.filePath);
+                }
+                offset += bytesWritten;
+            }
+            this.writePosition += piece.length;
+        }
+    }
+
     private async writeChunk(chunk: Buffer, callback: (error?: Error | null) => void): Promise<void> {
         if (this.isTerminal) {
             callback(this.abortReason ?? new UploadAbortedError("Upload is not accepting data: " + this.targetPath));
@@ -261,21 +300,12 @@ export default class StagedUpload implements IUploadSession {
         }
         this.armIdleTimer();
 
-        const start = this.writePosition;
         try {
-            const handle = this.writeHandle;
-            if (!handle) {
-                throw new Error("Staged file is not open: " + this.filePath);
-            }
-            let offset = 0;
-            while (offset < chunk.length) {
-                const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset, start + offset);
-                if (bytesWritten <= 0) {
-                    throw new Error("Could not write to the staged file (0 bytes written): " + this.filePath);
-                }
-                offset += bytesWritten;
-            }
-            this.writePosition = start + chunk.length;
+            // Encryption (when enabled) runs here, on the way to disk: the file always holds exactly the bytes
+            // the provider will store, so the flusher only reads it and retries never re-encrypt.
+            const pieces = this.cipher?.encryptor ? this.cipher.encryptor.update(chunk) : [chunk];
+            await this.appendToDisk(pieces);
+            this.receivedPosition += chunk.length;
             this.notifyProgress();
             callback();
         } catch (err) {
@@ -286,13 +316,28 @@ export default class StagedUpload implements IUploadSession {
         }
     }
 
-    /** The client sent everything: from now on `committedBytes` is final. */
-    private seal(): void {
+    /** The client sent everything: finish the last encrypted record, then `committedBytes` is final. */
+    private async seal(): Promise<void> {
+        if (this.phase !== "receiving") {
+            return;
+        }
+        try {
+            if (this.cipher?.encryptor) {
+                const tail = this.cipher.encryptor.finish();
+                if (tail.length > 0) {
+                    await this.appendToDisk(tail);
+                }
+            }
+        } catch (err) {
+            const error = err instanceof Error ? err : new Error(String(err));
+            this.abort(error);
+            throw this.mapError(error);
+        }
         if (this.phase !== "receiving") {
             return;
         }
         this.phase = "sealed";
-        this.finalSize = this.writePosition;
+        this.finalSize = this.receivedPosition;
         this.clearIdleTimer();
         this.notifyProgress();
     }
@@ -404,6 +449,6 @@ export default class StagedUpload implements IUploadSession {
     }
 
     public toDebugString(): string {
-        return this.targetPath + " [" + this.phase + "] committed=" + this.writePosition + " declared=" + (this.declaredSize ?? "?") + " id=" + this.id;
+        return this.targetPath + " [" + this.phase + "] received=" + this.receivedPosition + " stored=" + this.writePosition + " declared=" + (this.declaredSize ?? "?") + " id=" + this.id;
     }
 }

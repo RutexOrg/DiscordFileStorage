@@ -84,7 +84,9 @@ export default class UploadFlusher {
         let target: Writable | undefined;
         let reader: StagedFileReader | undefined;
         try {
-            target = await this.provider.createWriteStream(this.session.file);
+            // The staged file already holds provider-ready bytes (encrypted when encryption is enabled), so
+            // this is a pure read: no re-encryption, no second temporary copy on disk.
+            target = await this.provider.createRawWriteStream(this.session.file);
             const handle = await this.session.openReader();
             reader = new StagedFileReader(this.session, handle, this.options.readBlockSize);
             this.current = { reader, target };

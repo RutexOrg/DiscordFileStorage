@@ -99,7 +99,10 @@ export interface IUploadSession {
     readonly isTerminal: boolean;
     readonly sealed: boolean;
     readonly finalSize: number | null;
+    /** Provider-ready bytes that can be read from the local copy (ciphertext when encrypted). */
     readonly committedBytes: number;
+    /** Plaintext bytes received from the client (equals {@link committedBytes} without encryption). */
+    readonly receivedBytes: number;
     readonly visibleSize: number | null;
     /** True when `createCompleteReadStream()` can serve the file from a local copy while the provider catches up. */
     readonly hasLocalCopy: boolean;

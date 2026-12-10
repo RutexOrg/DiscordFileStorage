@@ -2,13 +2,22 @@ import DICloudApp from "../DICloudApp";
 import MutableBuffer from "../helper/MutableBuffer";
 
 import { createVFile, IFile } from "../file/IFile";
-import { PassThrough, pipeline, Readable, Transform, Writable } from "stream";
+import { Readable, Writable } from "stream";
 import { gcm } from '@noble/ciphers/aes';
 import { Cipher, utf8ToBytes } from '@noble/ciphers/utils';
 import { withResolvers, ensureStringLength } from "../helper/utils";
-import { createCipheriv, scryptSync } from "crypto";
+import { scryptSync } from "crypto";
+import { createDecryptingStream, createRecordEncryptor, IRecordEncryptor } from "./FileCipher.js";
 
 import Log from "../Log";
+
+/** A staged upload whose bytes are already in provider format (encrypted) when encryption is enabled. */
+export interface IStagedCipher {
+    /** Null for an unencrypted file: the staged bytes are the plaintext. */
+    readonly encryptor: IRecordEncryptor | null;
+    /** Turns the provider-ready staged stream back into plaintext for a local WebDAV GET. */
+    decrypt(source: Readable): Readable;
+}
 export interface IDelayedDeletionEntry {
     channel: string;
     message: string;
@@ -45,32 +54,47 @@ export default abstract class BaseProvider {
 
 
     private createCipher(iv: Uint8Array, salt?: Uint8Array): Cipher {
-        const password = this.client.getEncryptPassword();
-        // Backwards compatibility: files written before the KDF change have no salt. They were encrypted with
-        // the zero-padded 32-byte password, so keep that path alive for them; everything new uses scrypt.
-        if (!salt || salt.length === 0) {
-            const key = utf8ToBytes(ensureStringLength(password, 32));
-            return gcm(key, iv);
-        }
-        return gcm(new Uint8Array(this.deriveKey(password, salt)), iv);
+        return gcm(this.keyFor(salt), iv);
     }
 
     /**
-     * Encryption counterpart of {@link createCipher} for the write path.
-     *
-     * Streaming AES-GCM lets the upload encrypt straight into the provider stream instead of building a
-     * full-record plaintext buffer plus a full-record ciphertext buffer. The output is byte-for-byte the same
-     * as `@noble/ciphers`: same key, same 16-byte IV, same `ciphertext || tag` layout per record, so the file
-     * format and every already-uploaded file stay compatible.
+     * The AES key of one file. New files derive it with scrypt from their salt; files written before the
+     * KDF change have no salt and keep the zero-padded password key, so every existing file stays readable.
      */
-    private createNodeCipher(iv: Uint8Array, salt?: Uint8Array) {
+    private keyFor(salt?: Uint8Array): Uint8Array {
         const password = this.client.getEncryptPassword();
-        // Same backward-compatibility rule as createCipher(): legacy files had no salt and used the
-        // zero-padded password as the key.
-        const key = !salt || salt.length === 0
-            ? utf8ToBytes(ensureStringLength(password, 32))
-            : this.deriveKey(password, salt);
-        return createCipheriv("aes-256-gcm", key, iv);
+        if (!salt || salt.length === 0) {
+            return utf8ToBytes(ensureStringLength(password, 32));
+        }
+        return this.deriveKey(password, salt);
+    }
+
+    /**
+     * Encryption counterpart of {@link createCipher} for the write path is the shared record encryptor
+     * ({@link createRecordEncryptor}); it writes byte-for-byte the same `ciphertext || tag` records.
+     */
+
+    /**
+     * Cipher used by the staging writer. The staged file then holds exactly the bytes the provider will
+     * upload (ciphertext when encryption is on), so flushing it is a pure read and retries never re-encrypt.
+     * A local GET still gets plaintext through {@link decryptStagedStream}.
+     */
+    public createStagedCipher(file: IFile): IStagedCipher {
+        if (!file.encrypted) {
+            return { encryptor: null, decrypt: (source) => source };
+        }
+        return {
+            encryptor: createRecordEncryptor(this.keyFor(file.salt), file.iv, this.calculateProviderMaxSize()),
+            decrypt: (source) => this.decryptStagedStream(source, file),
+        };
+    }
+
+    /** Wraps a provider-ready stream (the staged file) with decryption for a local WebDAV GET. */
+    public decryptStagedStream(source: Readable, file: IFile): Readable {
+        if (!file.encrypted) {
+            return source;
+        }
+        return createDecryptingStream(source, this.createCipher(file.iv, file.salt), this.calculateSavedFileSize());
     }
 
     /**
@@ -101,64 +125,7 @@ export default abstract class BaseProvider {
 
     private async createReadStreamWithDecryption(file: IFile): Promise<Readable> {
         const readStream = await this.createRawReadStream(file);
-        const decipher = this.createCipher(file.iv, file.salt);
-        const decryptedRead = new PassThrough();
-
-        const encryptedChunkSize = this.calculateSavedFileSize();
-        const buffer = new MutableBuffer(encryptedChunkSize);
-
-
-        readStream.on("data", (chunk) => {
-            try {
-                const left = encryptedChunkSize - buffer.size;
-
-                if (chunk.length <= left) {
-                    buffer.write(chunk);
-                } else {
-                    buffer.write(chunk.subarray(0, left));
-                    const decrypted = decipher.decrypt(buffer.cloneNativeBuffer());
-                    const writeSuccess = decryptedRead.write(decrypted);
-                    if (!writeSuccess) {
-                        readStream.pause();
-                    }
-                    buffer.clear();
-                    buffer.write(chunk.subarray(left));
-                }
-            } catch (err) {
-                decryptedRead.destroy(err instanceof Error ? err : new Error(String(err)));
-                buffer.destroy();
-            }
-        });
-
-        readStream.on("end", () => {
-            try {
-                if (buffer.size > 0) {
-                    const decrypted = decipher.decrypt(buffer.cloneNativeBuffer());
-                    decryptedRead.write(decrypted);
-                }
-                buffer.destroy();
-                decryptedRead.end();
-            } catch (err) {
-                decryptedRead.destroy(err instanceof Error ? err : new Error(String(err)));
-                buffer.destroy();
-            }
-        });
-
-        decryptedRead.on("drain", () => {
-            readStream.resume();
-        });
-
-        readStream.on("error", (err) => {
-            decryptedRead.destroy(err);
-            buffer.destroy();
-        });
-
-        decryptedRead.on("error", (err) => {
-            readStream.destroy(err);
-            buffer.destroy();
-        });
-
-        return decryptedRead;
+        return this.decryptStagedStream(readStream, file);
     }
 
 
@@ -191,9 +158,7 @@ export default abstract class BaseProvider {
 
     private async createWriteStreamWithEncryption(file: IFile): Promise<Writable> {
         const rawWriteStream = await this.createRawWriteStream(file);
-        const maxSize = this.calculateProviderMaxSize();
-        let cipher = this.createNodeCipher(file.iv, file.salt);
-        let recordPlain = 0;
+        const encryptor = createRecordEncryptor(this.keyFor(file.salt), file.iv, this.calculateProviderMaxSize());
         const writeStreamAwaiter = withResolvers();
 
         let rawError: Error | undefined;
@@ -209,40 +174,16 @@ export default abstract class BaseProvider {
 
         const getError = () => rawError;
 
-        /**
-         * Closes the current fixed-size record and starts a new one. Both the ciphertext and the tag are
-         * handed to the raw stream immediately, so a full record never has to live in a local buffer.
-         */
-        const finishRecord = async () => {
-            const tail = cipher.final();
-            if (tail.length > 0) {
-                await this.writeToRaw(rawWriteStream, tail, getError);
-            }
-            await this.writeToRaw(rawWriteStream, cipher.getAuthTag(), getError);
-            cipher = this.createNodeCipher(file.iv, file.salt);
-            recordPlain = 0;
-        };
-
         return new Writable({
             write: async (chunk: Buffer, encoding, callback) => {
                 try {
                     if (rawError) {
                         throw rawError;
                     }
-                    let offset = 0;
                     // Records on the provider must be exactly `maxSize` plaintext bytes: the reader decrypts
-                    // fixed size records. A single write may straddle a record boundary, hence the loop.
-                    while (offset < chunk.length) {
-                        const take = Math.min(chunk.length - offset, maxSize - recordPlain);
-                        const ciphertext = cipher.update(chunk.subarray(offset, offset + take));
-                        offset += take;
-                        recordPlain += take;
-                        if (ciphertext.length > 0) {
-                            await this.writeToRaw(rawWriteStream, ciphertext, getError);
-                        }
-                        if (recordPlain === maxSize) {
-                            await finishRecord();
-                        }
+                    // fixed size records. The encryptor splits a write that straddles a boundary.
+                    for (const piece of encryptor.update(chunk)) {
+                        await this.writeToRaw(rawWriteStream, piece, getError);
                     }
                     callback();
                 } catch (err) {
@@ -255,8 +196,8 @@ export default abstract class BaseProvider {
                     // Only the last, shorter record is finished here. A file whose length is a multiple of
                     // the record size already closed its last record in write(), so no empty record is
                     // produced (that matches the previous format exactly).
-                    if (recordPlain > 0) {
-                        await finishRecord();
+                    for (const piece of encryptor.finish()) {
+                        await this.writeToRaw(rawWriteStream, piece, getError);
                     }
                     rawWriteStream.end();
                     await writeStreamAwaiter.promise; // we have to wait for rawWriteStream to finish, otherwise client will close connection too early thinking that upload is finished

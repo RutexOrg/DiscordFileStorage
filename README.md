@@ -120,7 +120,7 @@ Or, just use any client you want.
 
 # Limitations
 
-Uploads are streamed: the WebDAV staging folder keeps the body on disk, encryption runs as a stream, and the provider spools one Discord chunk at a time (a ~10 MB temp file), so upload memory no longer grows with the file size. The staging folder is picked by free space with a strong disk preference, so a RAM-backed tmpfs is used mainly when disk candidates are tight; ``--use-ram-fs`` removes that preference. Downloads are streamed from Discord as well, although the runtime can still retain some buffers. Very low memory devices are still not the primary target.
+Uploads are streamed: the WebDAV staging folder writes the body straight in provider format (encrypted when encryption is enabled) and the provider uploads that same file while it is still being received. Each Discord chunk is assembled in one ~10 MB memory buffer and sent directly, so no second temporary file is written and upload memory does not grow with the file size. The staging folder is picked by free space with a strong disk preference, so a RAM-backed tmpfs is used mainly when disk candidates are tight; ``--use-ram-fs`` removes that preference. Downloads are streamed from Discord as well, although the runtime can still retain some buffers. Very low memory devices are still not the primary target.
 
 # Known issues
 

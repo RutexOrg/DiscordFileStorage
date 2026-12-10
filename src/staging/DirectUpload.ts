@@ -88,6 +88,11 @@ export default class DirectUpload implements IUploadSession {
         return this.writePosition;
     }
 
+    /** Direct uploads are not encrypted here: the provider stream sees the same bytes the client sends. */
+    public get receivedBytes(): number {
+        return this.writePosition;
+    }
+
     public get visibleSize(): number | null {
         if (this.finalSizeValue !== null) {
             return this.finalSizeValue;

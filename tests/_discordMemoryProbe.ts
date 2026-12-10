@@ -7,9 +7,9 @@ import StagingArea from "../src/staging/StagingArea.js";
 import { createVFile, IChunkInfo, IFile } from "../src/file/IFile.js";
 
 /**
- * Memory probe for the real `DiscordFileProvider` (streaming encryption, disk-spooled multipart chunks,
- * REST upload), with a fake REST endpoint instead of the network. The fake consumes the file-backed body
- * the same way Bun's network layer does: in blocks, hashing only the payload, then waits before acking.
+ * Memory probe for the real `DiscordFileProvider` (streaming encryption, in-memory multipart chunks,
+ * REST upload), with a fake REST endpoint instead of the network. The fake consumes the body in blocks,
+ * hashing only the payload, then waits before acking.
  *
  * This is deliberately separate from `_memoryProbe.ts`: the fake provider used by the staging unit tests
  * bypasses the two layers that dominate the memory profile (encryption buffers and the Discord chunk
@@ -101,18 +101,19 @@ async function main(): Promise<void> {
     let messageId = 0;
 
     /**
-     * Consumes a file-backed multipart body the way Bun's network layer does: chunk by chunk, without
-     * materializing the whole body. Only the payload bytes are counted and hashed; the envelope is skipped.
-     * This is what makes the probe measure the provider rather than a test-side copy.
+     * Consumes a multipart body chunk by chunk, without materializing a second copy of the file part.
+     * Only the payload bytes are counted and hashed; the envelope is skipped. This is what makes the probe
+     * measure the provider rather than a test-side copy.
      */
-    const consumeMultipart = async (body: Blob, contentType: string | undefined): Promise<number> => {
+    const consumeMultipart = async (body: Buffer | Uint8Array | Blob, contentType: string | undefined): Promise<number> => {
         const match = contentType ? /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType) : null;
         const boundary = match?.[1] ?? match?.[2];
         if (!boundary) {
             throw new Error("Probe: REST request has no multipart boundary");
         }
 
-        const reader = body.stream().getReader();
+        const source = body instanceof Blob ? body : new Blob([body as BlobPart]);
+        const reader = source.stream().getReader();
         const marker = Buffer.from("\r\n--" + boundary);
         let carry = Buffer.alloc(0);
         let headerDone = false;
@@ -176,7 +177,7 @@ async function main(): Promise<void> {
             if (!/^\/channels\/[^/]+\/messages$/.test(route)) {
                 throw new Error("Probe: unexpected REST route " + route);
             }
-            const body = options.body as Blob;
+            const body = options.body as Buffer | Uint8Array | Blob;
             const contentType = options.headers?.["Content-Type"];
             const payload = await consumeMultipart(body, contentType);
 

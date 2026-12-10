@@ -281,7 +281,7 @@ export default class StagingArea {
             if (expected === null) {
                 continue;
             }
-            reserved += Math.max(0, expected - session.committedBytes);
+            reserved += Math.max(0, expected - session.receivedBytes);
         }
         return reserved;
     }
@@ -351,6 +351,9 @@ export default class StagingArea {
                 declaredSize: args.declaredSize,
                 file: args.file,
                 options: this.options,
+                // The staged file is written in provider format (encrypted when enabled): the flusher then
+                // uploads it as-is and never writes a second full copy.
+                cipher: this.provider.createStagedCipher(args.file),
                 mapError: args.mapError,
             });
             session.hooks = args.hooks;

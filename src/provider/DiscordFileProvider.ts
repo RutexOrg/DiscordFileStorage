@@ -1,7 +1,4 @@
 import path from "path";
-import os from "os";
-import { promises as fsPromises } from "fs";
-import type { FileHandle } from "fs/promises";
 import BaseProvider from "./BaseProvider.js";
 import HttpStreamPool from '../HttpStreamPool.js';
 
@@ -18,63 +15,46 @@ export const ENCRYPTION_OVERHEAD = 16; // 16 bytes for encryption metadata
 
 export const MAX_CHUNK_SIZE = (MAX_MB_CHUNK_SIZE * 1000 * 1000) - ENCRYPTION_OVERHEAD;
 
-/** Writes the whole buffer, even if the file system accepts only part of it in one call. */
-async function writeAll(handle: FileHandle, data: Uint8Array): Promise<void> {
-    let offset = 0;
-    while (offset < data.length) {
-        const { bytesWritten } = await handle.write(data, offset, data.length - offset);
-        if (bytesWritten === 0) {
-            throw new Error("Provider spool: the file accepted no bytes");
-        }
-        offset += bytesWritten;
-    }
-}
-
 export default class DiscordFileProvider extends BaseProvider {
 
     /**
-     * Sends one already completed multipart file through `@discordjs/rest`.
+     * Sends one complete multipart body that already lives in a memory buffer.
      *
-     * `passThroughBody` keeps Bun from rebuilding the body as `FormData`: a file-backed `Blob` is streamed
-     * from disk, so neither the REST layer nor the encryption code holds a copy of the chunk. The temp file
-     * is removed afterwards, whatever happens. `@discordjs/rest` still owns authentication, rate limits and
-     * retries; the body is a file, so a retry can read it again.
+     * `passThroughBody` keeps `@discordjs/rest` from wrapping the body again: the buffer is handed to Bun's
+     * fetch as-is. No temporary file is written, so a staged upload is read from disk exactly once (and an
+     * encrypted staging file is never encrypted twice). The buffer stays valid until this call resolves,
+     * which is what makes the REST layer's own retries able to resend it.
      */
-    private async sendChunkFile(
+    private async sendChunkBuffer(
         channel: TextChannel,
-        chunkPath: string,
+        multipartBody: Buffer,
         payloadSize: number,
-        bodySize: number,
         boundary: string,
         file: IFile,
         chunkNumber: number,
         isAbandoned: () => boolean,
     ): Promise<void> {
-        try {
-            const response = await this.client.getDiscordClient().rest.post(`/channels/${channel.id}/messages`, {
-                body: Bun.file(chunkPath),
-                passThroughBody: true,
-                headers: {
-                    "Content-Type": `multipart/form-data; boundary=${boundary}`,
-                    "Content-Length": String(bodySize),
-                },
-            }) as { id: string };
+        const response = await this.client.getDiscordClient().rest.post(`/channels/${channel.id}/messages`, {
+            body: multipartBody,
+            passThroughBody: true,
+            headers: {
+                "Content-Type": `multipart/form-data; boundary=${boundary}`,
+                "Content-Length": String(multipartBody.length),
+            },
+        }) as { id: string };
 
-            if (!response || typeof response.id !== "string") {
-                throw new Error("Discord did not return a message id for the uploaded chunk");
-            }
-
-            if (isAbandoned()) {
-                Log.info(`[${file.name}] Chunk ${chunkNumber} arrived after the upload was abandoned, deleting it.`);
-                this.addToDeletionQueue([{ channel: channel.id, message: response.id }]);
-                return;
-            }
-
-            file.chunks.push({ id: response.id, size: payloadSize });
-            Log.info(`[${file.name}] Chunk ${chunkNumber} added.`);
-        } finally {
-            await fsPromises.rm(chunkPath, { force: true }).catch(() => undefined);
+        if (!response || typeof response.id !== "string") {
+            throw new Error("Discord did not return a message id for the uploaded chunk");
         }
+
+        if (isAbandoned()) {
+            Log.info(`[${file.name}] Chunk ${chunkNumber} arrived after the upload was abandoned, deleting it.`);
+            this.addToDeletionQueue([{ channel: channel.id, message: response.id }]);
+            return;
+        }
+
+        file.chunks.push({ id: response.id, size: payloadSize });
+        Log.info(`[${file.name}] Chunk ${chunkNumber} added.`);
     }
 
     public async createRawReadStream(file: IFile): Promise<Readable> {
@@ -86,34 +66,33 @@ export default class DiscordFileProvider extends BaseProvider {
     /**
      * Uploads ciphertext (or plaintext when encryption is disabled) chunk by chunk.
      *
-     * Every Discord message is backed by a temp file containing a complete multipart body. The bytes are
-     * written to that file as they arrive and the file is handed to the REST layer as soon as it reaches
-     * `MAX_CHUNK_SIZE`; memory stays at the block size of the caller, independent of the file size. The
-     * chunk boundaries are identical to the previous in-memory implementation (`MAX_CHUNK_SIZE` bytes of
-     * the raw stream per message), so `file.size` and `file.chunks` keep their old meaning.
+     * Every Discord message is one `MAX_CHUNK_SIZE` block, copied straight into the multipart body buffer as
+     * the bytes arrive and sent from memory. There is no intermediate file: a staged upload therefore reads
+     * its disk copy once and writes nothing else, which keeps the provider I/O at a single read. Memory per
+     * running upload is bounded by one `MAX_CHUNK_SIZE` body, independent of the file size. The chunk
+     * boundaries are identical to the previous implementation (`MAX_CHUNK_SIZE` bytes of the raw stream per
+     * message), so `file.size` and `file.chunks` keep their old meaning.
      */
     public async createRawWriteStream(file: IFile): Promise<Writable> {
         Log.info(".createRawWriteStream() - file: " + file.name);
 
         const channel = this.client.getFilesChannel();
         const baseName = path.parse(truncate(file.name, 15)).name;
-        const spoolDirectory = await fsPromises.mkdtemp(path.join(os.tmpdir(), "dicloud-spool-"));
 
         let chunkId = 1;
         let totalFileSize = 0;
         let abandoned = false;
         const isAbandoned = () => abandoned;
 
-        let handle: FileHandle | undefined;
-        let chunkPath: string | undefined;
-        let boundary: string | undefined;
+        /** One multipart body: header + room for one full payload + trailer. */
+        let body: Buffer | undefined;
+        let headerLength = 0;
         let trailer: Buffer | undefined;
-        let bodySize = 0;
+        let boundary: string | undefined;
         let payloadSize = 0;
 
-        // Serializes writes, the final flush and the destroy cleanup. The Writable itself already invokes
-        // `_write` serially, but `_destroy` can race with an in-flight REST request; this chain makes sure
-        // the temp file is not removed while Bun is still streaming it.
+        // Serializes writes and the final flush. The Writable itself already invokes `_write` serially, but
+        // the chain also keeps `destroy` from tearing the buffer down while a REST request still uses it.
         let chain: Promise<void> = Promise.resolve();
         const enqueue = (operation: () => Promise<void>): Promise<void> => {
             const result = chain.then(operation, operation);
@@ -121,58 +100,40 @@ export default class DiscordFileProvider extends BaseProvider {
             return result;
         };
 
-        const closeHandle = async () => {
-            const current = handle;
-            handle = undefined;
-            if (current) {
-                await current.close().catch(() => undefined);
-            }
-        };
-
-        const openNextChunk = async () => {
+        const openNextChunk = () => {
             const chunkName = `${chunkId}-${baseName}${file.encrypted ? ".enc" : ""}`;
             const envelope = createMultipartEnvelope(chunkName);
-            chunkPath = path.join(spoolDirectory, `chunk-${chunkId}.multipart`);
-            boundary = envelope.boundary;
+            // The payload is copied directly into its final place in the body, so no full-chunk concat is
+            // needed when the chunk is sent.
+            body = Buffer.allocUnsafe(envelope.header.length + MAX_CHUNK_SIZE + envelope.trailer.length);
+            envelope.header.copy(body, 0);
+            headerLength = envelope.header.length;
             trailer = envelope.trailer;
-            bodySize = envelope.header.length + envelope.trailer.length;
+            boundary = envelope.boundary;
             payloadSize = 0;
-            handle = await fsPromises.open(chunkPath, "w");
-            await writeAll(handle, envelope.header);
         };
 
-        const finishChunk = async () => {
-            if (!handle || !chunkPath || !boundary) {
-                return;
-            }
-
-            const currentHandle = handle;
-            const currentPath = chunkPath;
-            const currentBoundary = boundary;
+        const sendCurrentChunk = async () => {
+            const currentBody = body;
             const currentTrailer = trailer;
-            const currentPayloadSize = payloadSize;
-            const currentBodySize = bodySize + currentPayloadSize;
-
-            if (!currentTrailer) {
-                throw new Error("Provider spool: chunk has no multipart trailer");
+            const currentBoundary = boundary;
+            if (!currentBody || !currentTrailer || !currentBoundary) {
+                throw new Error("Provider upload: chunk buffer is not open");
             }
 
-            // The trailer is the last part of the body, so the file is complete once it is written.
-            await writeAll(currentHandle, currentTrailer);
-            await currentHandle.close();
+            const currentPayloadSize = payloadSize;
+            currentTrailer.copy(currentBody, headerLength + currentPayloadSize);
+            const end = headerLength + currentPayloadSize + currentTrailer.length;
 
-            handle = undefined;
-            chunkPath = undefined;
-            boundary = undefined;
+            body = undefined;
             trailer = undefined;
-            bodySize = 0;
+            boundary = undefined;
             payloadSize = 0;
 
-            await this.sendChunkFile(
+            await this.sendChunkBuffer(
                 channel,
-                currentPath,
+                currentBody.subarray(0, end),
                 currentPayloadSize,
-                currentBodySize,
                 currentBoundary,
                 file,
                 chunkId,
@@ -187,27 +148,20 @@ export default class DiscordFileProvider extends BaseProvider {
                 if (abandoned) {
                     throw new Error("Upload abandoned");
                 }
-                if (!handle) {
-                    await openNextChunk();
+                if (!body) {
+                    openNextChunk();
                 }
 
                 const take = Math.min(data.length - offset, MAX_CHUNK_SIZE - payloadSize);
-                if (take > 0) {
-                    await writeAll(handle!, data.subarray(offset, offset + take));
-                    payloadSize += take;
-                    totalFileSize += take;
-                    offset += take;
-                }
+                data.copy(body!, headerLength + payloadSize, offset, offset + take);
+                payloadSize += take;
+                totalFileSize += take;
+                offset += take;
 
                 if (payloadSize === MAX_CHUNK_SIZE) {
-                    await finishChunk();
+                    await sendCurrentChunk();
                 }
             }
-        };
-
-        const cleanup = async () => {
-            await closeHandle();
-            await fsPromises.rm(spoolDirectory, { recursive: true, force: true }).catch(() => undefined);
         };
 
         return new Writable({
@@ -220,22 +174,23 @@ export default class DiscordFileProvider extends BaseProvider {
             final: (callback) => {
                 enqueue(async () => {
                     if (payloadSize > 0) {
-                        await finishChunk();
+                        await sendCurrentChunk();
                     }
                     file.size = totalFileSize;
                 }).then(
-                    () => cleanup().then(() => callback(), (err) => callback(err)),
-                    (err) => cleanup().then(
-                        () => callback(err instanceof Error ? err : new Error(String(err))),
-                        () => callback(err instanceof Error ? err : new Error(String(err))),
-                    ),
+                    () => callback(),
+                    (err) => callback(err instanceof Error ? err : new Error(String(err))),
                 );
             },
             destroy: (err, callback) => {
                 abandoned = true;
+                body = undefined;
+                trailer = undefined;
+                boundary = undefined;
+                // Wait for a REST request that is already using the buffer, then report the destroy.
                 enqueue(async () => undefined).then(
-                    () => cleanup().then(() => callback(err), () => callback(err)),
-                    () => cleanup().then(() => callback(err), () => callback(err)),
+                    () => callback(err),
+                    () => callback(err),
                 );
             },
         });

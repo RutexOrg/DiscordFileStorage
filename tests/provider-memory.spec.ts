@@ -47,7 +47,7 @@ function assertCommitted(result: DiscordMemoryProbeResult): void {
     assert.is(result.discardedChunks, 0);
     assert.ok(result.maxSendSize <= DISCORD_FILE_LIMIT);
     assert.ok(result.maxSendSize > 8 * MiB, "the provider should fill its chunks, got " + result.maxSendSize);
-    // The disk spool must keep the previous metadata layout: sequential cuts of exactly MAX_CHUNK_SIZE.
+    // The chunking must keep the previous metadata layout: sequential cuts of exactly MAX_CHUNK_SIZE.
     assert.is(result.maxSendSize, MAX_CHUNK_SIZE, "a full chunk must stay MAX_CHUNK_SIZE bytes");
     assert.is(result.chunks, Math.ceil(result.sentBytes / MAX_CHUNK_SIZE), "chunk count must match the stored size");
     // A completed upload must not leave the file behind in memory.

@@ -58,7 +58,7 @@ function findHeader(headers: Record<string, string> | undefined, name: string): 
     return undefined;
 }
 
-/** Reads a REST body. The provider always sends a file-backed `Bun.file`, which is a `Blob`. */
+/** Reads a REST body. The provider sends one `Buffer` multipart body per chunk. */
 async function readRestBody(body: unknown): Promise<Buffer> {
     if (Buffer.isBuffer(body)) {
         return body;

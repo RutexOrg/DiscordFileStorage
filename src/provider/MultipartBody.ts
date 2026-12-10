@@ -3,9 +3,8 @@ import { randomBytes } from "crypto";
 /**
  * Envelope of a one-file Discord multipart message.
  *
- * The body is written to disk as `header + payload + trailer`, then sent with
- * `REST.post({ body: Bun.file(path), passThroughBody: true })`. Bun streams a file-backed body from disk,
- * so the REST layer never has to copy the 10 MB chunk into a `Blob` or a `FormData`.
+ * The provider copies the chunk payload straight between `header` and `trailer` in one reusable body
+ * buffer and sends it with `REST.post({ body, passThroughBody: true })`. Nothing is materialized on disk.
  */
 export interface IMultipartEnvelope {
     boundary: string;

@@ -422,6 +422,34 @@ test("encrypted files round-trip and are stored bigger than the plain text", asy
     }, { enableEncrypt: true, encryptPassword: "test-password" }, { folders: ["/enc"] });
 });
 
+test("encrypted staging: the disk copy is ciphertext and the staged GET still returns plaintext", async () => {
+    await withApp(async (t) => {
+        const release = t.discord.holdSends(); // keep the provider flush behind the local download
+        // More than one record and more than one Discord chunk, so a record also straddles a chunk boundary.
+        const data = makeData(MAX_CHUNK_SIZE + 300 * KiB, 31);
+
+        assert.is((await put(t.baseUrl, "/enc-staged/a.bin", data)).status, 201);
+        const session = await liveUpload(t.app, "/enc-staged/a.bin");
+        assert.ok(session.sealed, "the body reached the disk");
+
+        // The staged file is already in provider format: plaintext plus one tag per record, not plaintext.
+        const staged = fs.readFileSync(session.filePath);
+        assert.is(staged.length, data.length + 2 * ENCRYPTION_OVERHEAD, "one tag per record");
+        assert.not.ok(staged.subarray(0, data.length).equals(data), "the staged bytes must be encrypted");
+
+        const downloaded = await get(t.baseUrl, "/enc-staged/a.bin");
+        assert.is(downloaded.status, 200);
+        assert.ok(downloaded.body.equals(data), "a GET while Discord is slow is decrypted from the staged copy");
+        assert.equal(filesChannelMessages(t.discord), [], "the staged GET did not wait for Discord");
+
+        release();
+        await expectStagingEmpty(t.stagingDirectory);
+        assert.is(t.discord.storedBytes("files"), data.length + 2 * ENCRYPTION_OVERHEAD);
+        const after = await get(t.baseUrl, "/enc-staged/a.bin");
+        assert.ok(after.body.equals(data), "after the commit the provider serves the same plaintext");
+    }, { enableEncrypt: true, encryptPassword: "test-password" }, { folders: ["/enc-staged"] });
+});
+
 test("staging disabled: encrypted files round-trip directly through the provider", async () => {
     await withApp(async (t) => {
         const data = makeData(700 * KiB, 27);
