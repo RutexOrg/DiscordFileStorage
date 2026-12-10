@@ -78,6 +78,41 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     /* Upload pipeline (network -> disk -> provider)                                             */
     /* ----------------------------------------------------------------------------------------- */
 
+    /**
+     * Opens a read stream for a source path, preferring the staged copy of an upload that is still being
+     * flushed (so a server-side copy does not wait for Discord). Falls back to the provider once the upload
+     * has settled, exactly like a normal download.
+     */
+    private async openSourceReadStream(filePath: string): Promise<Readable> {
+        const live = this.client.getStaging().getLive(filePath);
+        if (live) {
+            const complete = live.sealed || (live.declaredSize !== null && await live.waitUntilSealed());
+            if (complete && !live.isTerminal && live.hasLocalCopy && live.finalSize !== null && this.client.getStaging().getLive(filePath) === live) {
+                try {
+                    return await live.createCompleteReadStream!();
+                } catch (err) {
+                    Log.info(".copy", "Staged copy is gone, falling back to the provider: " + filePath, err ?? "");
+                }
+            }
+        }
+
+        await this.client.getStaging().whenSettled(filePath);
+        await this.client.getDownloadStaging().whenSettled(filePath);
+
+        if (!this.fs.pathExists(filePath)) {
+            throw new Error("Source file is gone: " + filePath);
+        }
+        const stat = this.fs.statSync(filePath);
+        if (!stat.isFile()) {
+            throw new Error("Source is not a file: " + filePath);
+        }
+        const file = this.fs.getFile(filePath);
+        if (file.size === 0 || file.chunks.length === 0) {
+            return Readable.from([]);
+        }
+        return await this.client.createReadStream(file);
+    }
+
     private queueChunksForDeletion(chunks: IChunkInfo[]) {
         if (chunks.length === 0) {
             return;
@@ -466,11 +501,14 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         return new Promise(async (resolve) => {
             const from = pathFrom.toString();
             const to = pathTo.toString();
-            const newFile = createVFile(pathTo.fileName(), 0, false);
+            // Filled in once the source file is known, so an encrypted copy gets its own IV/salt.
+            let newFile: IFile | undefined;
 
             const fail = (reason: string, err?: unknown) => {
                 Log.info(".copy", reason + ": " + to, err ?? "");
-                this.queueChunksForDeletion(newFile.chunks);
+                if (newFile) {
+                    this.queueChunksForDeletion(newFile.chunks);
+                }
                 if (this.fs.pathExists(to) && this.fs.getFile(to).chunks.length === 0) {
                     this.fs.rmSync(to, { force: true });
                 }
@@ -482,19 +520,14 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
                     return resolve(false);
                 }
 
-                // The source may still be on its way to the provider.
-                await this.client.getStaging().whenSettled(from);
-                if (!this.fs.pathExists(from)) {
-                    return resolve(false);
-                }
-
                 this.fs.mkdirSync(path.parse(to).dir, { recursive: true });
 
-                const oldFile = this.fs.getFile(from);
-                newFile.encrypted = oldFile.encrypted;
-                newFile.size = oldFile.size;
+                // Source may still be uploading: read it the same way a download does, from the staged copy
+                // once the client body is complete, instead of waiting for the provider flush to finish.
+                const encrypted = this.fs.pathExists(from) ? this.fs.getFile(from).encrypted : this.client.shouldEncryptFiles();
+                newFile = createVFile(pathTo.fileName(), 0, encrypted);
 
-                const readStream = await this.client.getProvider().createReadStream(oldFile);
+                const readStream = await this.openSourceReadStream(from);
                 const writeStream = await this.client.getProvider().createWriteStream(newFile);
 
                 writeStream.on("error", (err) => {
@@ -508,7 +541,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
                 writeStream.on("finish", () => {
                     Log.info(".copy", "Stream finished: " + to);
-                    this.fs.setFile(to, newFile);
+                    this.fs.setFile(to, newFile!);
 
                     this.locks.set(to, new LocalLockManager());
                     const oldProps = this.properties.get(from);
