@@ -112,10 +112,35 @@ async function main(): Promise<void> {
             throw new Error("Probe: REST request has no multipart boundary");
         }
 
-        const source = body instanceof Blob ? body : new Blob([body as BlobPart]);
-        const reader = source.stream().getReader();
         const marker = Buffer.from("\r\n--" + boundary);
-        let carry = Buffer.alloc(0);
+
+        if (!(body instanceof Blob)) {
+            // A Buffer body is what Bun's fetch receives from the provider. Read the payload in place: the
+            // probe must measure the upload path, not an extra copy made by the fake REST endpoint.
+            const view = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+            const headerEnd = view.indexOf("\r\n\r\n");
+            if (headerEnd === -1) {
+                throw new Error("Probe: multipart body has no header");
+            }
+            const payloadStart = headerEnd + 4;
+            const payloadEnd = view.indexOf(marker, payloadStart);
+            if (payloadEnd === -1) {
+                throw new Error("Probe: multipart body has no trailer");
+            }
+            const payloadBuffer = view.subarray(payloadStart, payloadEnd);
+            sentHash.update(payloadBuffer);
+            sample();
+            return payloadBuffer.length;
+        }
+
+        // A Blob body (an old file-backed upload) is streamed; only the small carry is copied.
+        const slices = async function* (data: Blob): AsyncGenerator<Buffer> {
+            for await (const value of data.stream()) {
+                yield Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            }
+        };
+
+        let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
         let headerDone = false;
         let payload = 0;
         let finished = false;
@@ -127,13 +152,8 @@ async function main(): Promise<void> {
             sentHash.update(data);
         };
 
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) {
-                break;
-            }
-
-            let buffer = carry.length > 0 ? Buffer.concat([carry, Buffer.from(value)]) : Buffer.from(value);
+        for await (const value of slices(body)) {
+            let buffer = carry.length > 0 ? Buffer.concat([carry, value]) : value;
             carry = Buffer.alloc(0);
 
             if (!headerDone) {

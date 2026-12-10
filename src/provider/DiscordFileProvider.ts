@@ -84,12 +84,13 @@ export default class DiscordFileProvider extends BaseProvider {
         let abandoned = false;
         const isAbandoned = () => abandoned;
 
-        /** One multipart body: header + room for one full payload + trailer. */
+        /** One multipart body, reused for every chunk: header + room for one full payload + trailer. */
         let body: Buffer | undefined;
         let headerLength = 0;
         let trailer: Buffer | undefined;
         let boundary: string | undefined;
         let payloadSize = 0;
+        let chunkOpen = false;
 
         // Serializes writes and the final flush. The Writable itself already invokes `_write` serially, but
         // the chain also keeps `destroy` from tearing the buffer down while a REST request still uses it.
@@ -104,13 +105,18 @@ export default class DiscordFileProvider extends BaseProvider {
             const chunkName = `${chunkId}-${baseName}${file.encrypted ? ".enc" : ""}`;
             const envelope = createMultipartEnvelope(chunkName);
             // The payload is copied directly into its final place in the body, so no full-chunk concat is
-            // needed when the chunk is sent.
-            body = Buffer.allocUnsafe(envelope.header.length + MAX_CHUNK_SIZE + envelope.trailer.length);
+            // needed when the chunk is sent. The buffer is reused for every chunk: only one allocation per
+            // stream (and one chunk of live memory), no matter how large the file is.
+            const needed = envelope.header.length + MAX_CHUNK_SIZE + envelope.trailer.length;
+            if (!body || body.length < needed) {
+                body = Buffer.allocUnsafe(needed);
+            }
             envelope.header.copy(body, 0);
             headerLength = envelope.header.length;
             trailer = envelope.trailer;
             boundary = envelope.boundary;
             payloadSize = 0;
+            chunkOpen = true;
         };
 
         const sendCurrentChunk = async () => {
@@ -125,10 +131,10 @@ export default class DiscordFileProvider extends BaseProvider {
             currentTrailer.copy(currentBody, headerLength + currentPayloadSize);
             const end = headerLength + currentPayloadSize + currentTrailer.length;
 
-            body = undefined;
-            trailer = undefined;
-            boundary = undefined;
+            // The next chunk may overwrite the buffer only after this request has consumed it: `await` below
+            // is what makes the reuse safe. The allocation is kept for the next chunk.
             payloadSize = 0;
+            chunkOpen = false;
 
             await this.sendChunkBuffer(
                 channel,
@@ -148,7 +154,7 @@ export default class DiscordFileProvider extends BaseProvider {
                 if (abandoned) {
                     throw new Error("Upload abandoned");
                 }
-                if (!body) {
+                if (!chunkOpen) {
                     openNextChunk();
                 }
 
@@ -177,6 +183,10 @@ export default class DiscordFileProvider extends BaseProvider {
                         await sendCurrentChunk();
                     }
                     file.size = totalFileSize;
+                    body = undefined;
+                    trailer = undefined;
+                    boundary = undefined;
+                    chunkOpen = false;
                 }).then(
                     () => callback(),
                     (err) => callback(err instanceof Error ? err : new Error(String(err))),
@@ -187,6 +197,7 @@ export default class DiscordFileProvider extends BaseProvider {
                 body = undefined;
                 trailer = undefined;
                 boundary = undefined;
+                chunkOpen = false;
                 // Wait for a REST request that is already using the buffer, then report the destroy.
                 enqueue(async () => undefined).then(
                     () => callback(err),
