@@ -145,10 +145,7 @@ If you still having issues with this, i recommend to use [WinSCP](https://winscp
 Current tested limit for a single file is about 750MB, but i guess it depends on your internet connection.
 For now no other solution for this, sorry. 
 
-3. Half-working SSL support. You can use it, but you have to be aware of potential security issues, since TLS_REJECT_UNAUTHORIZED is set to 0 because of some problems which i dont know how to fix for the moment. But if you dont care much about targeted intercetion of your data, you can use it. \
-Will do some work in the future to fix this.
-
-4. Not all webdav clients are working as expected. Will do some work in the future to fix this.
+3. Not all webdav clients are working as expected. Will do some work in the future to fix this.
 
 # Contributing
 
