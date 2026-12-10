@@ -120,7 +120,7 @@ Or, just use any client you want.
 
 # Limitations
 
-Does not suitable for low memory devices. Uploading and downloading uing in-memory buffer, so it can consume memory.
+Uploads are streamed: the WebDAV staging folder keeps the body on disk, encryption runs as a stream, and the provider spools one Discord chunk at a time (a ~10 MB temp file), so upload memory no longer grows with the file size. Downloads are streamed from Discord as well, although the runtime can still retain some buffers. Very low memory devices are still not the primary target.
 
 # Known issues
 

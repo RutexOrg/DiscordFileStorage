@@ -6,7 +6,7 @@ import { PassThrough, pipeline, Readable, Transform, Writable } from "stream";
 import { gcm } from '@noble/ciphers/aes';
 import { Cipher, utf8ToBytes } from '@noble/ciphers/utils';
 import { withResolvers, ensureStringLength } from "../helper/utils";
-import { scryptSync } from "crypto";
+import { createCipheriv, scryptSync } from "crypto";
 
 import Log from "../Log";
 export interface IDelayedDeletionEntry {
@@ -53,6 +53,24 @@ export default abstract class BaseProvider {
             return gcm(key, iv);
         }
         return gcm(new Uint8Array(this.deriveKey(password, salt)), iv);
+    }
+
+    /**
+     * Encryption counterpart of {@link createCipher} for the write path.
+     *
+     * Streaming AES-GCM lets the upload encrypt straight into the provider stream instead of building a
+     * full-record plaintext buffer plus a full-record ciphertext buffer. The output is byte-for-byte the same
+     * as `@noble/ciphers`: same key, same 16-byte IV, same `ciphertext || tag` layout per record, so the file
+     * format and every already-uploaded file stay compatible.
+     */
+    private createNodeCipher(iv: Uint8Array, salt?: Uint8Array) {
+        const password = this.client.getEncryptPassword();
+        // Same backward-compatibility rule as createCipher(): legacy files had no salt and used the
+        // zero-padded password as the key.
+        const key = !salt || salt.length === 0
+            ? utf8ToBytes(ensureStringLength(password, 32))
+            : this.deriveKey(password, salt);
+        return createCipheriv("aes-256-gcm", key, iv);
     }
 
     /**
@@ -173,10 +191,11 @@ export default abstract class BaseProvider {
 
     private async createWriteStreamWithEncryption(file: IFile): Promise<Writable> {
         const rawWriteStream = await this.createRawWriteStream(file);
-        const cipher = this.createCipher(file.iv, file.salt);
+        const maxSize = this.calculateProviderMaxSize();
+        let cipher = this.createNodeCipher(file.iv, file.salt);
+        let recordPlain = 0;
         const writeStreamAwaiter = withResolvers();
 
-        let buffer = new MutableBuffer(this.calculateProviderMaxSize());
         let rawError: Error | undefined;
 
         rawWriteStream.on("finish", () => {
@@ -186,10 +205,23 @@ export default abstract class BaseProvider {
         rawWriteStream.on("error", (err) => {
             rawError = err instanceof Error ? err : new Error(String(err));
             writeStreamAwaiter.reject(rawError);
-            buffer.destroy();
         });
 
         const getError = () => rawError;
+
+        /**
+         * Closes the current fixed-size record and starts a new one. Both the ciphertext and the tag are
+         * handed to the raw stream immediately, so a full record never has to live in a local buffer.
+         */
+        const finishRecord = async () => {
+            const tail = cipher.final();
+            if (tail.length > 0) {
+                await this.writeToRaw(rawWriteStream, tail, getError);
+            }
+            await this.writeToRaw(rawWriteStream, cipher.getAuthTag(), getError);
+            cipher = this.createNodeCipher(file.iv, file.salt);
+            recordPlain = 0;
+        };
 
         return new Writable({
             write: async (chunk: Buffer, encoding, callback) => {
@@ -197,19 +229,20 @@ export default abstract class BaseProvider {
                     if (rawError) {
                         throw rawError;
                     }
-                    const maxSize = this.calculateProviderMaxSize();
                     let offset = 0;
                     // Records on the provider must be exactly `maxSize` plaintext bytes: the reader decrypts
-                    // fixed size records. A single write may be larger than one record, hence the loop.
+                    // fixed size records. A single write may straddle a record boundary, hence the loop.
                     while (offset < chunk.length) {
-                        const left = maxSize - buffer.size;
-                        if (chunk.length - offset <= left) {
-                            buffer.write(chunk.subarray(offset), encoding);
-                            break;
+                        const take = Math.min(chunk.length - offset, maxSize - recordPlain);
+                        const ciphertext = cipher.update(chunk.subarray(offset, offset + take));
+                        offset += take;
+                        recordPlain += take;
+                        if (ciphertext.length > 0) {
+                            await this.writeToRaw(rawWriteStream, ciphertext, getError);
                         }
-                        buffer.write(chunk.subarray(offset, offset + left), encoding);
-                        offset += left;
-                        await this.writeToRaw(rawWriteStream, cipher.encrypt(buffer.flush()), getError);
+                        if (recordPlain === maxSize) {
+                            await finishRecord();
+                        }
                     }
                     callback();
                 } catch (err) {
@@ -219,15 +252,11 @@ export default abstract class BaseProvider {
             final: async (callback) => {
                 Log.info("[BaseProvider] final() Finalizing upload.");
                 try {
-                    if (buffer.size > 0) {
-                        // `flush()` returns a view into the internal buffer. `destroy()` drops the
-                        // MutableBuffer's reference, but the view keeps the backing store alive until the
-                        // cipher has read it, so this avoids the extra full-size copy `flushAndDestory()` made.
-                        const plaintext = buffer.flush();
-                        buffer.destroy();
-                        await this.writeToRaw(rawWriteStream, cipher.encrypt(plaintext), getError);
-                    } else {
-                        buffer.destroy();
+                    // Only the last, shorter record is finished here. A file whose length is a multiple of
+                    // the record size already closed its last record in write(), so no empty record is
+                    // produced (that matches the previous format exactly).
+                    if (recordPlain > 0) {
+                        await finishRecord();
                     }
                     rawWriteStream.end();
                     await writeStreamAwaiter.promise; // we have to wait for rawWriteStream to finish, otherwise client will close connection too early thinking that upload is finished
@@ -238,7 +267,6 @@ export default abstract class BaseProvider {
             },
             destroy: (err, callback) => {
                 Log.info("[BaseProvider] destroy() Destroying write stream (error: " + err + ")");
-                buffer.destroy();
                 // The raw stream must go too, otherwise an upload cancelled by the client keeps sending chunks.
                 rawWriteStream.destroy(err ?? undefined);
                 callback(err);

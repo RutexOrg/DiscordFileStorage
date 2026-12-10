@@ -7,9 +7,9 @@ import StagingArea from "../src/staging/StagingArea.js";
 import { createVFile, IChunkInfo, IFile } from "../src/file/IFile.js";
 
 /**
- * Memory probe for the real `DiscordFileProvider` (encryption, MutableBuffer, 10 MiB chunking), with a
- * fake Discord channel instead of the network. The fake `send` behaves like the REST layer: it hashes and
- * copies the payload it is given, then waits before acknowledging the request.
+ * Memory probe for the real `DiscordFileProvider` (streaming encryption, disk-spooled multipart chunks,
+ * REST upload), with a fake REST endpoint instead of the network. The fake consumes the file-backed body
+ * the same way Bun's network layer does: in blocks, hashing only the payload, then waits before acking.
  *
  * This is deliberately separate from `_memoryProbe.ts`: the fake provider used by the staging unit tests
  * bypasses the two layers that dominate the memory profile (encryption buffers and the Discord chunk
@@ -100,33 +100,103 @@ async function main(): Promise<void> {
     let maxSendSize = 0;
     let messageId = 0;
 
-    const channel = {
-        id: "files-channel",
-        send: async (options: { files: Array<{ attachment: Buffer }> }) => {
-            const data = options.files[0].attachment;
-            sends++;
-            sentBytes += data.length;
-            maxSendSize = Math.max(maxSendSize, data.length);
+    /**
+     * Consumes a file-backed multipart body the way Bun's network layer does: chunk by chunk, without
+     * materializing the whole body. Only the payload bytes are counted and hashed; the envelope is skipped.
+     * This is what makes the probe measure the provider rather than a test-side copy.
+     */
+    const consumeMultipart = async (body: Blob, contentType: string | undefined): Promise<number> => {
+        const match = contentType ? /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType) : null;
+        const boundary = match?.[1] ?? match?.[2];
+        if (!boundary) {
+            throw new Error("Probe: REST request has no multipart boundary");
+        }
+
+        const reader = body.stream().getReader();
+        const marker = Buffer.from("\r\n--" + boundary);
+        let carry = Buffer.alloc(0);
+        let headerDone = false;
+        let payload = 0;
+        let finished = false;
+        const emit = (data: Buffer) => {
+            if (data.length === 0) {
+                return;
+            }
+            payload += data.length;
             sentHash.update(data);
+        };
+
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+                break;
+            }
+
+            let buffer = carry.length > 0 ? Buffer.concat([carry, Buffer.from(value)]) : Buffer.from(value);
+            carry = Buffer.alloc(0);
+
+            if (!headerDone) {
+                const headerEnd = buffer.indexOf("\r\n\r\n");
+                if (headerEnd === -1) {
+                    carry = buffer;
+                    sample();
+                    continue;
+                }
+                buffer = buffer.subarray(headerEnd + 4);
+                headerDone = true;
+            }
+
+            if (!finished) {
+                const payloadEnd = buffer.indexOf(marker);
+                if (payloadEnd === -1) {
+                    const keep = marker.length - 1;
+                    if (buffer.length > keep) {
+                        emit(buffer.subarray(0, buffer.length - keep));
+                        carry = buffer.subarray(buffer.length - keep);
+                    } else {
+                        carry = buffer;
+                    }
+                } else {
+                    emit(buffer.subarray(0, payloadEnd));
+                    finished = true;
+                }
+            }
+
             sample();
-            // Discord.js wraps the buffer in a Blob/FormData before the network write; that layer makes
-            // its own snapshot. Keep it alive across the simulated network delay, like a real request.
-            const copy = Buffer.from(data);
+        }
+
+        if (!headerDone) {
+            throw new Error("Probe: multipart body has no header");
+        }
+        return payload;
+    };
+
+    const fakeRest = {
+        post: async (route: string, options: { body?: unknown; headers?: Record<string, string> }) => {
+            if (!/^\/channels\/[^/]+\/messages$/.test(route)) {
+                throw new Error("Probe: unexpected REST route " + route);
+            }
+            const body = options.body as Blob;
+            const contentType = options.headers?.["Content-Type"];
+            const payload = await consumeMultipart(body, contentType);
+
+            sends++;
+            sentBytes += payload;
+            maxSendSize = Math.max(maxSendSize, payload);
             sample();
             await sleep(25);
-            if (copy.length !== data.length) {
-                throw new Error("Fake Discord: payload changed while the send was in flight");
-            }
             sample();
-            return { id: "message-" + ++messageId };
+            return { id: "message-" + ++messageId, attachments: [] };
         },
     };
+
+    const channel = { id: "files-channel" };
 
     const app = {
         getEncryptPassword: () => "provider-memory-probe",
         shouldEncryptFiles: () => encrypt,
         getFilesChannel: () => channel,
-        getDiscordClient: () => ({ channels: { cache: new Map() } }),
+        getDiscordClient: () => ({ channels: { cache: new Map() }, rest: fakeRest }),
     };
     const provider = new DiscordFileProvider(app as never);
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "dicloud-provider-memory-"));

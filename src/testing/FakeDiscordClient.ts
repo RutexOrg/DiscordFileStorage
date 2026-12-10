@@ -18,8 +18,9 @@ import {
  * names, the same real `Collection` class and the same call order, so `DICloudApp` runs unchanged:
  *
  *   client.login() -> emits "ready"; client.guilds.fetch(); guild.channels.fetch(); guild.channels.create();
- *   channel.send({ files: [AttachmentBuilder] }); message.attachments.first().url; channel.messages.fetch();
- *   channel.messages.delete(); message.edit(); client.destroy().
+ *   channel.send({ files: [AttachmentBuilder] }); client.rest.post("/channels/:id/messages", { body });
+ *   message.attachments.first().url; channel.messages.fetch(); channel.messages.delete(); message.edit();
+ *   client.destroy().
  *
  * Usage:  `const { client, discord } = createFakeDiscordClient();`
  *         `boot({ discordClient: client, token: "fake", guildId: FAKE_GUILD_ID, ... })`
@@ -31,6 +32,89 @@ export const FAKE_GUILD_ID = "000000000000000001";
 const FAKE_BOT_ID = "000000000000000002";
 
 type SendOptions = { content?: string; files?: FakeFileOption[] };
+
+/** The subset of `@discordjs/rest` that DICloud uses directly (multipart chunk uploads). */
+type RestRequestOptions = {
+    body?: unknown;
+    headers?: Record<string, string>;
+};
+
+interface MultipartPart {
+    name?: string;
+    filename?: string;
+    data: Buffer;
+}
+
+function findHeader(headers: Record<string, string> | undefined, name: string): string | undefined {
+    if (!headers) {
+        return undefined;
+    }
+    const wanted = name.toLowerCase();
+    for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() === wanted) {
+            return value;
+        }
+    }
+    return undefined;
+}
+
+/** Reads a REST body. The provider always sends a file-backed `Bun.file`, which is a `Blob`. */
+async function readRestBody(body: unknown): Promise<Buffer> {
+    if (Buffer.isBuffer(body)) {
+        return body;
+    }
+    if (body instanceof Uint8Array) {
+        return Buffer.from(body);
+    }
+    if (body && typeof (body as { arrayBuffer?: unknown }).arrayBuffer === "function") {
+        return Buffer.from(await (body as Blob).arrayBuffer());
+    }
+    throw new Error("FakeClient: unsupported REST body " + typeof body);
+}
+
+/** Minimal multipart/form-data parser: enough for the one-file + payload_json bodies DICloud sends. */
+function parseMultipart(body: Buffer, boundary: string): MultipartPart[] {
+    const delimiter = Buffer.from("--" + boundary);
+    const headerSeparator = Buffer.from("\r\n\r\n");
+    const parts: MultipartPart[] = [];
+    let index = body.indexOf(delimiter);
+
+    while (index !== -1) {
+        let start = index + delimiter.length;
+        if (body[start] === 0x2d && body[start + 1] === 0x2d) { // closing "--"
+            break;
+        }
+        if (body[start] === 0x0d && body[start + 1] === 0x0a) {
+            start += 2;
+        }
+
+        const headerEnd = body.indexOf(headerSeparator, start);
+        if (headerEnd === -1) {
+            break;
+        }
+        const headerText = body.subarray(start, headerEnd).toString("utf8");
+        const dataStart = headerEnd + headerSeparator.length;
+        const next = body.indexOf(delimiter, dataStart);
+        if (next === -1) {
+            break;
+        }
+
+        let dataEnd = next;
+        if (dataEnd >= 2 && body[dataEnd - 2] === 0x0d && body[dataEnd - 1] === 0x0a) {
+            dataEnd -= 2;
+        }
+
+        const disposition = /content-disposition:\s*form-data;([^\r\n]*)/i.exec(headerText)?.[1] ?? "";
+        parts.push({
+            name: /name="([^"]*)"/i.exec(disposition)?.[1],
+            filename: /filename="([^"]*)"/i.exec(disposition)?.[1],
+            data: body.subarray(dataStart, dataEnd),
+        });
+        index = next;
+    }
+
+    return parts;
+}
 
 /** Matches `discord.js.Attachment` for the fields DICloud reads. */
 export class FakeAttachment {
@@ -226,6 +310,47 @@ export class FakeClient extends EventEmitter {
     public readonly discord: FakeDiscord;
     public readonly guilds = new FakeGuildManager(this);
     public readonly channels = new FakeChannelManager(this);
+    /**
+     * Stand-in for the `rest` property of a real discord.js `Client`. DICloud uploads chunks directly through
+     * `rest.post()` (a file-backed multipart body streamed by Bun) instead of `channel.send()`, so the fake
+     * parses that body and feeds the same in-memory Discord, including latency, gates and fault injection.
+     */
+    public readonly rest = {
+        post: async (route: string, options: RestRequestOptions = {}): Promise<unknown> => {
+            const match = /^(?:\/v\d+)?\/channels\/([^/]+)\/messages$/.exec(route);
+            if (!match) {
+                throw new Error("FakeClient: unsupported REST route " + route);
+            }
+            const channelId = match[1];
+
+            const contentType = findHeader(options.headers, "content-type");
+            const boundary = contentType ? /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType) : null;
+            const boundaryValue = boundary?.[1] ?? boundary?.[2];
+            if (!boundaryValue) {
+                throw new Error("FakeClient: REST request has no multipart boundary");
+            }
+
+            const body = await readRestBody(options.body);
+            const parts = parseMultipart(body, boundaryValue);
+            const file = parts.find((part) => part.filename !== undefined);
+            if (!file) {
+                throw new Error("FakeClient: REST request has no file part");
+            }
+
+            const record = await this.discord.sendMessage(channelId, {
+                files: [{ attachment: file.data, name: file.filename }],
+            });
+            return {
+                id: record.id,
+                attachments: record.attachments.map((attachment) => ({
+                    id: attachment.id,
+                    filename: attachment.name,
+                    size: attachment.size,
+                    url: attachment.url,
+                })),
+            };
+        },
+    };
     public readonly user = { id: FAKE_BOT_ID, username: "dicloud-test-bot", bot: true, tag: "dicloud-test-bot#0001" };
     public readyTimestamp?: number;
     public readonly guildId: string;
