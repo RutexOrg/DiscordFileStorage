@@ -38,6 +38,9 @@ export interface IBootParams {
     /** Upload staging overrides (tests use their own folder and short timings). */
     stagingEnabled?: boolean;
     stagingDirectory?: string;
+    stagingFallbackDirectories?: string[];
+    /** Ignore the disk-vs-RAM preference and stage wherever the most free space is (`--use-ram-fs`). */
+    stagingUseRamFs?: boolean;
     stagingFlushRetryDelayMs?: number;
     uploadIdleTimeoutMs?: number;
     zipConcurrency?: number;
@@ -117,6 +120,8 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         Object.entries({
             enabled: params.stagingEnabled,
             directory: params.stagingDirectory,
+            fallbackDirectories: params.stagingFallbackDirectories,
+            useRamFs: params.stagingUseRamFs,
             flushRetryDelayMs: params.stagingFlushRetryDelayMs,
             idleTimeoutMs: params.uploadIdleTimeoutMs,
         }).filter(([, value]) => value !== undefined),
@@ -261,6 +266,7 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 }
 
 export async function envBoot() {
+    const stagingUseRamFs = process.argv.includes("--use-ram-fs");
     const token = getEnv("TOKEN", "Please set the TOKEN to your bot token");
     const guildId = getEnv("GUILD_ID", "Please set the GUILD_ID to your guild id");
     const filesChannelName = getEnv("FILES_CHANNEL", "Please set the FILES_CHANNEL to your files channel name", "string", "files");
@@ -305,6 +311,7 @@ export async function envBoot() {
         saveToDisk,
         stagingDirectory,
         stagingEnabled,
+        stagingUseRamFs,
         zipConcurrency,
         webdavPath,
         certsDir: certsDir || undefined,

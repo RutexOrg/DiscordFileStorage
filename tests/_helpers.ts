@@ -351,6 +351,9 @@ export function makeArea(options: Partial<StagingOptions> = {}, provider: FakePr
     const area = new StagingArea(
         {
             directory,
+            // The temp folder of the test is the only candidate: a default disk fallback would win over a
+            // RAM-backed temp directory and the test would stop looking at the folder it prepared.
+            fallbackDirectories: [],
             flushRetryDelayMs: 10,
             readBlockSize: 256 * 1024,
             ...options,
@@ -444,6 +447,9 @@ export const DEFAULT_BOOT_PARAMS: Omit<IBootParams, "discordClient" | "stagingDi
     encryptPassword: "",
     saveTimeout: 30,
     saveToDisk: false,
+    // Tests stage in their own temp folder; the default disk fallback must not replace it on hosts whose
+    // temp directory lives on tmpfs.
+    stagingFallbackDirectories: [],
 };
 
 /** Boots the real server (express + webdav-server + DICloudApp) against a fresh fake Discord. */
@@ -459,6 +465,7 @@ export async function startTestApp(
         ...overrides,
         stagingEnabled: stagingOverrides.enabled ?? overrides.stagingEnabled,
         stagingDirectory: stagingOverrides.directory ?? stagingDirectory,
+        stagingFallbackDirectories: stagingOverrides.fallbackDirectories ?? overrides.stagingFallbackDirectories ?? [],
         // Short retry delays: the tests should not wait seconds for what production tolerates.
         stagingFlushRetryDelayMs: stagingOverrides.flushRetryDelayMs ?? 20,
         uploadIdleTimeoutMs: stagingOverrides.idleTimeoutMs,

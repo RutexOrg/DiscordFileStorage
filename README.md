@@ -58,7 +58,7 @@ Copy the link and visit it. Follow the instructions to invite the bot to your se
 4. Create a file named ``.env`` in the root of the project. There example file ``env.example``, so you can just copy it and rename to ```.env```. You should fill the file with your data (token, server id). Other settings are optional and documented in the file. \
 __If you dont have opportunity to use .env file, you can set environment variables instead, they should have the same names as in `.env.example` file.__
 
-5. To run the bot, run ``bun run boot`` (or ``bun run start``). Bun runs the TypeScript sources directly, so no build step is required.
+5. To run the bot, run ``bun run boot`` (or ``bun run start``). Bun runs the TypeScript sources directly, so no build step is required. Add ``--use-ram-fs`` to ignore the disk-vs-RAM staging preference and stage on whichever candidate has the most free space.
 
 Other useful commands (all run with Bun):
 - ``bun run start`` – start the bot from ``bootloader.ts``.
@@ -120,7 +120,7 @@ Or, just use any client you want.
 
 # Limitations
 
-Uploads are streamed: the WebDAV staging folder keeps the body on disk, encryption runs as a stream, and the provider spools one Discord chunk at a time (a ~10 MB temp file), so upload memory no longer grows with the file size. Downloads are streamed from Discord as well, although the runtime can still retain some buffers. Very low memory devices are still not the primary target.
+Uploads are streamed: the WebDAV staging folder keeps the body on disk, encryption runs as a stream, and the provider spools one Discord chunk at a time (a ~10 MB temp file), so upload memory no longer grows with the file size. The staging folder is picked by free space with a strong disk preference, so a RAM-backed tmpfs is used mainly when disk candidates are tight; ``--use-ram-fs`` removes that preference. Downloads are streamed from Discord as well, although the runtime can still retain some buffers. Very low memory devices are still not the primary target.
 
 # Known issues
 

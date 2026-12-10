@@ -22,13 +22,19 @@ export const TERMINAL_PHASES: ReadonlySet<StagedUploadPhase> = new Set(["committ
 export interface StagingOptions {
     /** When false, uploads bypass the staging folder and go straight to the provider. */
     enabled: boolean;
-    /** Preferred root folder for staged files. */
+    /** Preferred root folder for staged files; still weighed against `fallbackDirectories` by free space. */
     directory: string;
     /**
-     * Folders tried in order when `directory` cannot be created or written to. The first writable one wins.
-     * When none of them works, uploads go straight to the provider.
+     * Additional folders considered when picking the staging folder. The largest disk-backed folder with
+     * at least 1 GiB free wins; RAM-backed folders are used when no disk folder has that much room. When
+     * none of them is writable, uploads go straight to the provider.
      */
     fallbackDirectories: string[];
+    /**
+     * Ignore the disk-vs-RAM preference and pick the candidate with the most free space, whichever file
+     * system it lives on (the `--use-ram-fs` flag).
+     */
+    useRamFs: boolean;
     /** A receiving upload that gets no data for this long is cancelled. 0 disables the timeout. */
     idleTimeoutMs: number;
     /** Granularity used by the provider flusher when reading the staged file. Bounds the memory per upload. */
@@ -47,6 +53,7 @@ export const DEFAULT_STAGING_OPTIONS: StagingOptions = {
         "/tmp/dicloud/staging",
         path.join(os.tmpdir(), "dicloud", "staging"),
     ],
+    useRamFs: false,
     idleTimeoutMs: 2 * 60 * 1000,
     readBlockSize: 1024 * 1024,
     flushRetries: 3,

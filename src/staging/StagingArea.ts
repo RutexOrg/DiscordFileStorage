@@ -126,33 +126,74 @@ export default class StagingArea {
     }
 
     /**
-     * Tries the configured folder first, then the standard fallbacks. A folder counts as writable only when
-     * the server can create it and write a probe file there, not merely when it exists.
+     * Probes every candidate folder, then picks the best one. A folder counts as writable only when the
+     * server can create it and write a probe file there, not merely when it exists. Free space and the
+     * disk/RAM type decide the winner: a disk folder with at least 1 GiB free wins, otherwise a RAM-backed
+     * folder with room is used, and as a last resort the largest writable folder of any type.
      */
     private async findWritableDirectory(): Promise<string | null> {
         const candidates = uniqueDirectories([this.options.directory, ...this.options.fallbackDirectories]);
+        const probed: IStagingCandidate[] = [];
         for (const candidate of candidates) {
-            try {
-                await fs.promises.mkdir(candidate, { recursive: true });
-                const probe = path.join(candidate, ".dicloud-write-test-" + process.pid + "-" + randomUUID());
-                const handle = await fs.promises.open(probe, "w");
-                try {
-                    await handle.write("ok");
-                } finally {
-                    await handle.close();
-                    await fs.promises.rm(probe, { force: true });
-                }
-                if (path.resolve(candidate) !== path.resolve(this.options.directory)) {
-                    Log.error("[StagingArea] Configured staging folder is not writable, using fallback: " + candidate);
-                }
-                return candidate;
-            } catch (err) {
-                Log.error(
-                    "[StagingArea] Staging folder is not writable: " + candidate + " | " + (err instanceof Error ? err.message : String(err)),
-                );
+            probed.push(await this.probeCandidate(candidate));
+        }
+
+        const { chosen, reason } = chooseStagingCandidate(probed, this.options.useRamFs);
+        for (const candidate of probed) {
+            Log.info(
+                "[StagingArea] Verdict " + candidate.directory + ": " +
+                (candidate === chosen ? "selected" : candidate.error ? "unusable (" + errorText(candidate.error) + ")" : "not selected") +
+                " | storage=" + storageLabel(candidate) + " | free=" + formatBytes(candidate.freeBytes),
+            );
+        }
+        if (!chosen) {
+            Log.error("[StagingArea] Decision: no writable staging folder, uploads will go directly to the provider");
+            return null;
+        }
+
+        const configured = path.resolve(this.options.directory);
+        if (chosen.directory !== configured) {
+            const configuredCandidate = probed.find((candidate) => candidate.directory === configured);
+            if (configuredCandidate && !configuredCandidate.writable) {
+                Log.error("[StagingArea] Configured staging folder is not writable, using: " + chosen.directory);
+            } else {
+                Log.info("[StagingArea] Configured staging folder is not the best candidate (" + reason + "), using: " + chosen.directory);
             }
         }
-        return null;
+        Log.info(
+            "[StagingArea] Decision: using " + chosen.directory + " | storage=" + storageLabel(chosen) +
+            " | free=" + formatBytes(chosen.freeBytes) + " | reason=" + reason,
+        );
+        return chosen.directory;
+    }
+
+    /** Creates the folder, writes a probe file, and records whether it can be used and how much room it has. */
+    private async probeCandidate(directory: string): Promise<IStagingCandidate> {
+        const ramBacked = await isRamBackedDirectory(directory);
+        try {
+            await fs.promises.mkdir(directory, { recursive: true });
+            const probe = path.join(directory, ".dicloud-write-test-" + process.pid + "-" + randomUUID());
+            const handle = await fs.promises.open(probe, "w");
+            try {
+                await handle.write("ok");
+            } finally {
+                await handle.close();
+                await fs.promises.rm(probe, { force: true });
+            }
+            const freeBytes = await freeBytesOf(directory);
+            Log.info(
+                "[StagingArea] Candidate " + directory + ": writable=true | storage=" + (ramBacked ? "ram" : "disk") +
+                " | free=" + formatBytes(freeBytes),
+            );
+            return { directory, ramBacked, freeBytes, writable: true };
+        } catch (err) {
+            const error = err instanceof Error ? err : new Error(String(err));
+            Log.error(
+                "[StagingArea] Candidate " + directory + ": writable=false | storage=" + (ramBacked ? "ram" : "disk") +
+                " | error=" + errorText(error),
+            );
+            return { directory, ramBacked, freeBytes: null, writable: false, error };
+        }
     }
 
     private async clearDirectory(): Promise<void> {
@@ -247,13 +288,11 @@ export default class StagingArea {
 
     /** Free bytes available to this process on the staging file system, or null when it cannot be queried. */
     public async freeBytes(): Promise<number | null> {
-        try {
-            const stats = await fs.promises.statfs(this.directory);
-            return Number(stats.bavail) * Number(stats.bsize);
-        } catch (err) {
-            Log.error("[StagingArea] Cannot read the free space of " + this.directory, err);
-            return null;
+        const free = await freeBytesOf(this.directory);
+        if (free === null) {
+            Log.error("[StagingArea] Cannot read the free space of " + this.directory);
         }
+        return free;
     }
 
     /**
@@ -519,4 +558,120 @@ function uniqueDirectories(directories: string[]): string[] {
         }
     }
     return result;
+}
+
+/** Linux `statfs` magic numbers of the in-memory file systems staging must avoid. */
+const RAM_FS_MAGIC = new Set([
+    0x01021994, // TMPFS_MAGIC
+    0x858458f6, // RAMFS_MAGIC
+]);
+
+/**
+ * True when `directory` (or its nearest existing parent, for a folder that is not created yet) lives on a
+ * RAM-backed file system. Only Linux exposes the file-system magic through `statfs`; elsewhere this is false.
+ */
+async function isRamBackedDirectory(directory: string): Promise<boolean> {
+    if (process.platform !== "linux") {
+        return false;
+    }
+    let current = path.resolve(directory);
+    while (true) {
+        try {
+            const stats = await fs.promises.statfs(current);
+            return RAM_FS_MAGIC.has(Number(stats.type));
+        } catch {
+            const parent = path.dirname(current);
+            if (parent === current) {
+                return false;
+            }
+            current = parent;
+        }
+    }
+}
+
+export interface IStagingCandidate {
+    directory: string;
+    ramBacked: boolean;
+    freeBytes: number | null;
+    writable: boolean;
+    error?: Error;
+}
+
+/** A disk folder with at least this much room always wins over a RAM-backed folder. */
+const MIN_COMFORTABLE_FREE_BYTES = 1024 ** 3;
+
+function freeBytesOf(directory: string): Promise<number | null> {
+    return fs.promises.statfs(directory).then(
+        (stats) => Number(stats.bavail) * Number(stats.bsize),
+        () => null,
+    );
+}
+
+function storageLabel(candidate: IStagingCandidate): string {
+    return candidate.ramBacked ? "ram" : "disk";
+}
+
+function errorText(error: Error): string {
+    return error.message || String(error);
+}
+
+function formatBytes(bytes: number | null): string {
+    if (bytes === null) {
+        return "unknown";
+    }
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+    }
+    return (unit === 0 ? value : value.toFixed(2)) + " " + units[unit];
+}
+
+function maxByFreeSpace(candidates: IStagingCandidate[]): IStagingCandidate | undefined {
+    let best: IStagingCandidate | undefined;
+    for (const candidate of candidates) {
+        if (!best || (candidate.freeBytes ?? -1) > (best.freeBytes ?? -1)) {
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+/**
+ * Picks the staging folder. Without `useRamFs`, the preference is:
+ *   1. the largest disk-backed folder with at least 1 GiB free;
+ *   2. a RAM-backed folder with at least 1 GiB free when no disk candidate has that much room;
+ *   3. the largest RAM folder when nothing has 1 GiB free, otherwise the largest disk folder.
+ * With `useRamFs`, the storage type is ignored and the folder with the most free space wins.
+ */
+export function chooseStagingCandidate(
+    candidates: IStagingCandidate[],
+    useRamFs = false,
+): { chosen?: IStagingCandidate; reason: string } {
+    const writable = candidates.filter((candidate) => candidate.writable);
+    if (writable.length === 0) {
+        return { reason: "no writable folder" };
+    }
+    if (useRamFs) {
+        return { chosen: maxByFreeSpace(writable), reason: "largest free space (--use-ram-fs is set)" };
+    }
+
+    const comfortable = writable.filter((candidate) => (candidate.freeBytes ?? 0) >= MIN_COMFORTABLE_FREE_BYTES);
+    const comfortableDisk = comfortable.filter((candidate) => !candidate.ramBacked);
+    if (comfortableDisk.length > 0) {
+        return { chosen: maxByFreeSpace(comfortableDisk), reason: "largest disk folder with at least 1 GiB free" };
+    }
+
+    const comfortableRam = comfortable.filter((candidate) => candidate.ramBacked);
+    if (comfortableRam.length > 0) {
+        return { chosen: maxByFreeSpace(comfortableRam), reason: "no writable disk folder has 1 GiB free, using the largest RAM folder" };
+    }
+
+    const bestRam = maxByFreeSpace(writable.filter((candidate) => candidate.ramBacked));
+    if (bestRam) {
+        return { chosen: bestRam, reason: "no writable folder has 1 GiB free, using the largest available RAM folder" };
+    }
+    return { chosen: maxByFreeSpace(writable), reason: "no writable folder has 1 GiB free, using the largest available disk folder" };
 }

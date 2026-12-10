@@ -5,7 +5,8 @@ import * as path from "path";
 import { assert } from "./assert";
 
 import { createVFile } from "../src/file/IFile.js";
-import StagingArea from "../src/staging/StagingArea.js";
+import StagingArea, { chooseStagingCandidate } from "../src/staging/StagingArea.js";
+import type { IStagingCandidate } from "../src/staging/StagingArea.js";
 import { UploadAbortedError } from "../src/staging/types.js";
 import type { MemoryProbeResult } from "./_memoryProbe.js";
 import {
@@ -80,6 +81,31 @@ test("staging preflight: disabled and unwritable folders fall back to a standard
     assert.ok(fs.existsSync(fallback));
     await area.stop();
     assert.equal(listFiles(fallback), []);
+});
+
+test("staging selection: free space and disk/RAM preference, --use-ram-fs ignores the type", () => {
+    const GiB = 1024 * 1024 * 1024;
+    const candidate = (directory: string, ramBacked: boolean, freeGiB: number, writable = true): IStagingCandidate => ({
+        directory,
+        ramBacked,
+        freeBytes: writable ? freeGiB * GiB : null,
+        writable,
+    });
+
+    // Disk wins when it is the largest comfortable candidate.
+    assert.equal(chooseStagingCandidate([candidate("disk", false, 10), candidate("ram", true, 7)]).chosen?.directory, "disk");
+    // Small disk, plenty of RAM: RAM wins.
+    assert.equal(chooseStagingCandidate([candidate("disk", false, 0.5), candidate("ram", true, 7)]).chosen?.directory, "ram");
+    // A disk with at least 1 GiB free stays the first choice even when RAM is larger.
+    assert.equal(chooseStagingCandidate([candidate("disk", false, 2), candidate("ram", true, 16)]).chosen?.directory, "disk");
+    assert.equal(chooseStagingCandidate([candidate("disk", false, 2), candidate("ram", true, 3)]).chosen?.directory, "disk");
+    // Nothing has 1 GiB: RAM is used when available, otherwise the largest disk.
+    assert.equal(chooseStagingCandidate([candidate("disk", false, 0.5), candidate("ram", true, 0.8)]).chosen?.directory, "ram");
+    assert.equal(chooseStagingCandidate([candidate("disk", false, 0.5)]).chosen?.directory, "disk");
+    // No writable candidate at all: the caller falls back to direct uploads.
+    assert.is(chooseStagingCandidate([candidate("disk", false, 0.5, false)]).chosen, undefined);
+    // --use-ram-fs drops the storage-type preference: the largest free space wins.
+    assert.equal(chooseStagingCandidate([candidate("disk", false, 2), candidate("ram", true, 7)], true).chosen?.directory, "ram");
 });
 
 test("staging capacity: free space minus what running uploads still need", async () => {

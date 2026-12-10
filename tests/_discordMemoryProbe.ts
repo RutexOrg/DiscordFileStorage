@@ -201,7 +201,7 @@ async function main(): Promise<void> {
     const provider = new DiscordFileProvider(app as never);
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "dicloud-provider-memory-"));
     const area = new StagingArea(
-        { directory, readBlockSize: MiB, flushRetryDelayMs: 10, idleTimeoutMs: 0 },
+        { directory, fallbackDirectories: [], readBlockSize: MiB, flushRetryDelayMs: 10, idleTimeoutMs: 0 },
         provider,
     );
 
