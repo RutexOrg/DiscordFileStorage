@@ -64,7 +64,7 @@ Other useful commands (all run with Bun):
 - ``bun start`` – start the bot from ``bootloader.ts``.
 - ``bun dev`` – restart on change.
 - ``bun clean`` (or ``bun run boot -- --clean``) – load the file index without starting WebDAV/web panel and print file attachments that no file references.
-- ``bun clean:confirm`` (or ``bun run boot -- --clean --confirm-clean``) – same, but also delete the orphaned attachments from Discord.
+- ``bun clean:confirm`` (or ``bun run boot -- --clean --confirm-clean``) – same, but also delete the orphaned attachments from Provider.
 - ``bun test`` – run the test suites with Bun's built-in runner.
 - ``bun test:raw`` / ``test:http`` / ``test:staging`` – run a single suite.
 
@@ -129,10 +129,6 @@ Once server started, the webdav server will be available on port 3000:
 ```url
 http://localhost:3000/dav
 ```
-
-Windows explorer will support webdav out of the box. You can now [add windows network drive](https://www.maketecheasier.com/map-webdav-drive-windows10/) to http://localhost:3000/dav and use DICloud as a regular drive. 
-Or, just use any client you want.
-
 
 # Known issues
 
