@@ -5,7 +5,7 @@ WORKDIR /app
 COPY package.json bun.lock ./
 COPY src ./src
 COPY bootloader.ts index.ts ./
-COPY .env ./
+
 
 RUN bun install --frozen-lockfile
 
