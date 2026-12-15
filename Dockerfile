@@ -9,10 +9,7 @@ COPY bootloader.ts index.ts ./
 
 RUN bun install --frozen-lockfile
 
-RUN mkdir -p certs
 EXPOSE 3000/tcp
 ENV NODE_ENV=production
 
 CMD ["bun", "run", "start"]
-
-VOLUME [ "/app/certs" ]

@@ -2,6 +2,7 @@ import { Readable, Writable } from "stream";
 import { ResourceType, v2, Errors } from "webdav-server";
 import { LocalLockManager, LocalPropertyManager } from "webdav-server/lib/index.v2.js";
 import type { IncomingMessage, ServerResponse } from "http";
+import type { NextFunction, Request, Response } from "express";
 
 
 import mime from "mime-types";
@@ -11,9 +12,9 @@ import { createVFile, IChunkInfo, IFile } from "../file/IFile";
 import DICloudApp from "../DICloudApp.js";
 import VolumeEx from "../file/VolumeEx.js";
 import Log from "../Log.js";
-import { ENCRYPTION_OVERHEAD } from "../provider/DiscordFileProvider";
 import { UploadAbortedError } from "../staging/types.js";
-import type { IUploadSession } from "../staging/types.js";
+import { UploadTargetDirectoryError } from "../upload/UploadService.js";
+import { parseRangeHeader, sendHttpFile } from "../web/HttpEndpoint.js";
 
 
 class VirtualDiscordFileSystemSerializer implements v2.FileSystemSerializer {
@@ -33,6 +34,9 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         super(new VirtualDiscordFileSystemSerializer());
         this.client = client;
         this.fs = client.getFs();
+        // Upload publishing/rollback is shared with the HTTP endpoints (see UploadService); the only
+        // WebDAV-local state a rollback must drop is this handler's locks and properties for the path.
+        client.getUploads().onEntryRemoved = (filePath) => this.cleanupLocksAndProperties(new v2.Path(filePath));
     }
 
 
@@ -114,48 +118,81 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     }
 
     private queueChunksForDeletion(chunks: IChunkInfo[]) {
-        if (chunks.length === 0) {
-            return;
-        }
-        this.client.getProvider().addToDeletionQueue(chunks.map(chunk => ({
-            channel: this.client.getFilesChannel().id,
-            message: chunk.id
-        })));
+        this.client.getUploads().queueChunksForDeletion(chunks);
     }
 
-    /** The provider has the file: publish it, replacing whatever the path held before. */
-    private commitUpload(session: IUploadSession, previous: IFile) {
-        const filePath = session.targetPath;
-        if (!this.fs.pathExists(filePath) || !this.fs.statSync(filePath).isFile()) {
-            // Deleted (or turned into a folder) while the upload was running: the data must not come back.
-            Log.info(".commitUpload", "Target is gone, discarding uploaded chunks: " + filePath);
-            this.queueChunksForDeletion(session.file.chunks);
-            return;
+    /**
+     * Lock tokens submitted with this request (the `If` and `Lock-Token` headers), each stored both as
+     * written and without the `urn:uuid:` prefix. Null when there is no HTTP request (external context):
+     * enforcement then does not apply, as only HTTP clients can submit a token at all.
+     */
+    private submittedLockTokens(ctx: { context: unknown }): Set<string> | null {
+        const request = (ctx.context as { request?: IncomingMessage }).request;
+        if (!request?.headers) {
+            return null;
         }
-
-        // The chunks of the content being replaced are only deleted now, when the new content is complete.
-        // A cancelled or failed overwrite therefore leaves the previous file intact.
-        this.queueChunksForDeletion(this.fs.getFile(filePath).chunks);
-
-        const file = session.file;
-        file.name = path.parse(filePath).base;
-        file.created = previous.created ?? file.created;
-        file.modified = new Date();
-        this.fs.setFile(filePath, file);
-        this.client.markForUpload();
-        Log.info(".commitUpload", "Committed " + filePath + " (" + file.chunks.length + " chunks, " + file.size + " bytes)");
+        const tokens = new Set<string>();
+        for (const value of [request.headers.if, request.headers["lock-token"]]) {
+            if (!value) {
+                continue;
+            }
+            const text = Array.isArray(value) ? value.join(" ") : value;
+            for (const match of text.matchAll(/<([^>]+)>/g)) {
+                const token = match[1].trim();
+                tokens.add(token);
+                tokens.add(token.replace(/^urn:uuid:/i, ""));
+            }
+        }
+        return tokens;
     }
 
-    /** The upload will never be committed: remove the placeholder, keep the previous content. */
-    private rollbackUpload(session: { targetPath: string }, entryCreatedByUpload: boolean) {
-        const filePath = session.targetPath;
-        if (!entryCreatedByUpload) {
-            return; // an overwrite never touched the previous entry, so there is nothing to restore
+    /**
+     * True when a write to `filePath` must be refused because a lock covering it (the resource itself,
+     * or an ancestor collection locked with Depth: infinity — Depth: 1 also covers immediate children)
+     * has no token among those submitted. webdav-server only evaluates a *submitted* If header, so
+     * without this check a writer that submits nothing at all would silently succeed under a lock
+     * (RFC 4918 §7.5/§10.4 require 423 Locked unless the token is demonstrated).
+     */
+    private lockBlock(filePath: string, ctx: { context: unknown }): boolean {
+        const tokens = this.submittedLockTokens(ctx);
+        if (!tokens) {
+            return false;
         }
-        Log.info(".rollbackUpload", "Removing placeholder entry: " + filePath);
-        this.fs.rmSync(filePath, { force: true });
-        this.cleanupLocksAndProperties(new v2.Path(filePath));
-        this.client.markForUpload();
+        let current = filePath;
+        let isSelf = true;
+        while (true) {
+            const manager = this.locks.get(current);
+            if (manager) {
+                for (const lock of manager.locks) {
+                    if (lock.expired()) {
+                        continue;
+                    }
+                    const covers = isSelf || lock.depth === -1
+                        || (lock.depth === 1 && path.posix.dirname(filePath) === current);
+                    if (!covers) {
+                        continue;
+                    }
+                    if (!tokens.has(lock.uuid) && !tokens.has(lock.uuid.replace(/^urn:uuid:/i, ""))) {
+                        return true;
+                    }
+                }
+            }
+            if (current === "/") {
+                break;
+            }
+            const parent = path.posix.dirname(current);
+            if (parent === current) {
+                break;
+            }
+            current = parent;
+            isSelf = false;
+        }
+        return false;
+    }
+
+    /** True when any of `paths` is write-locked for this request. */
+    private anyLockBlocked(paths: string[], ctx: { context: unknown }): boolean {
+        return paths.some((p) => this.lockBlock(p, ctx));
     }
 
     /**
@@ -172,33 +209,6 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
             return error.kind === "superseded" ? Errors.ResourceAlreadyExists : Errors.ResourceNotFound;
         }
         return error;
-    }
-
-    /**
-     * webdav-server only pipes the request body into our stream. When the client goes away it neither ends
-     * nor destroys that stream, so the disconnect is detected here and the upload is cancelled.
-     */
-    private watchRequest(session: IUploadSession, ctx: v2.OpenWriteStreamInfo, writer: Writable) {
-        const request = (ctx.context as unknown as { request?: IncomingMessage }).request;
-        if (!request || typeof request.once !== "function") {
-            return;
-        }
-
-        const onAborted = () => session.abort(new UploadAbortedError("Client aborted the request: " + session.targetPath));
-        const onError = (err: Error) => session.abort(new UploadAbortedError("Request stream failed: " + err.message));
-        const onClose = () => {
-            if (!request.complete) {
-                session.abort(new UploadAbortedError("Client closed the connection before the body was complete: " + session.targetPath));
-            }
-        };
-        request.once("aborted", onAborted);
-        request.once("error", onError);
-        request.once("close", onClose);
-        writer.once("close", () => {
-            request.removeListener("aborted", onAborted);
-            request.removeListener("error", onError);
-            request.removeListener("close", onClose);
-        });
     }
 
     /* ----------------------------------------------------------------------------------------- */
@@ -218,10 +228,9 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
             const file = this.fs.getFile(path.toString());
 
-            if(file.encrypted){
-                return callback(undefined, file.size - (ENCRYPTION_OVERHEAD * file.chunks.length)); // -16 bytes for each chunk for encryption metadata. client side will wait for full file, so if we provide size with metadata, which exists only on the server, the client will wait for the metadata to be downloaded which will never happen.
-            }
-            return callback(undefined, file.size);
+            // Plaintext size: the per-record encryption tags exist only on the server, and reporting
+            // them would make the client wait for metadata bytes that never arrive.
+            return callback(undefined, this.client.getProvider().plaintextSize(file));
         }
         return callback(undefined, this.fs.getTreeSizeRecursive(path.toString()));
     }
@@ -271,6 +280,10 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
     _create(path: v2.Path, ctx: v2.CreateInfo, callback: v2.SimpleCallback): void {
         Log.info(".create", path.toString(), getContext(ctx));
+
+        if (this.lockBlock(path.toString(), ctx)) {
+            return callback(Errors.Locked);
+        }
 
         if (ctx.type.isDirectory) {
             this.fs.mkdirSync(path.toString(), { recursive: true });
@@ -370,89 +383,36 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         const declaredSize = getDeclaredSize(ctx);
         Log.info(".openWriteStream", targetSource, declaredSize, mode);
 
-        const staging = this.client.getStaging();
-        const decision = await staging.canUseStaging(declaredSize, true);
-        if (!decision.ok) {
-            Log.warn(
-                ".openWriteStream",
-                "Staging is not used for " + filePath + ": " + decision.reason + ". Uploading directly to the provider",
-            );
+        if (this.lockBlock(filePath, ctx)) {
+            return callback(Errors.Locked);
         }
 
-        let session: IUploadSession;
         try {
-            const stat = this.fs.statSync(filePath);
-            if (!stat.isFile()) {
-                return callback(Errors.InvalidOperation);
-            }
-
-            // A second upload of the same path supersedes the first one. Its rollback may remove the placeholder
-            // entry it created, so the entry is checked again right after.
-            await staging.supersede(filePath);
-
-            let entryCreatedByUpload = mode === "mustCreate";
-            if (!this.fs.pathExists(filePath)) {
-                this.fs.setFile(filePath, createVFile(path.fileName(), 0, this.client.shouldEncryptFiles()));
-                entryCreatedByUpload = true;
-                this.client.markForUpload();
-            }
-            const previous = this.fs.getFile(filePath);
-
-            const startArgs = {
+            const request = (ctx.context as unknown as { request?: IncomingMessage }).request;
+            const { writer } = await this.client.getUploads().startUpload({
                 targetPath: filePath,
                 declaredSize,
-                file: createVFile(path.fileName(), 0, this.client.shouldEncryptFiles()),
+                request,
+                // `_create` already made the placeholder for a mustCreate PUT: a failed upload owns it.
+                entryCreatedHint: mode === "mustCreate",
                 mapError: (error: Error) => this.mapWriteError(error),
-                hooks: {
-                    onCommit: (s: IUploadSession) => this.commitUpload(s, previous),
-                    onRollback: (s: IUploadSession) => this.rollbackUpload(s, entryCreatedByUpload),
-                    onDiscardChunks: (chunks: IChunkInfo[]) => this.queueChunksForDeletion(chunks),
-                },
-            };
-            try {
-                session = decision.ok ? await staging.startUpload(startArgs) : await staging.startDirectUpload(startArgs);
-            } catch (err) {
-                // Nothing was published: drop the placeholder this request may have created.
-                this.rollbackUpload({ targetPath: filePath }, entryCreatedByUpload);
-                throw err;
+            });
+            return callback(undefined, writer);
+        } catch (err) {
+            if (err instanceof UploadTargetDirectoryError) {
+                return callback(Errors.InvalidOperation);
             }
-        } catch (err) {
-            Log.error(".openWriteStream", "Failed to start upload of " + filePath, err);
-            return callback(err instanceof Error ? err : new Error(String(err)));
-        } finally {
-            // The session now reserves its own remaining bytes (or staging was not used at all): the
-            // preflight reservation must not keep the space of this upload twice.
-            decision.release?.();
-        }
-
-        let writer: Writable;
-        try {
-            writer = session.createWriter();
-        } catch (err) {
             const error = err instanceof Error ? err : new Error(String(err));
-            session.abort(error);
+            Log.error(".openWriteStream", "Failed to start upload of " + filePath, error);
             return callback(this.mapWriteError(error));
         }
-        this.watchRequest(session, ctx, writer);
-
-        writer.on("finish", () => {
-            Log.info(".openWriteStream", "Body received: " + filePath + " | " + session.toDebugString());
-        });
-
-        writer.on("error", (err) => {
-            Log.info(".openWriteStream", "Stream error: " + filePath + " | " + err);
-        });
-        // Log.info(".openWriteStream", "Stream opened: " + filePath);
-
-        return callback(undefined, writer);
     }
-
 
     async _delete(path: v2.Path, ctx: v2.DeleteInfo, callback: v2.SimpleCallback): Promise<void> {
         Log.info(".delete", path.toString(), getContext(ctx));
 
         if (path.toString() == "/") {
-            return callback(Errors.InvalidOperation);
+            return callback(Errors.Forbidden);
         }
 
         const stat = this.fs.statSync(path.toString());
@@ -464,6 +424,10 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
         if (stat.isDirectory()) {
             filesToDelete.push(...this.fs.getPathsRecursive(path.toString()));
+        }
+
+        if (this.anyLockBlocked([path.toString(), ...filesToDelete], ctx)) {
+            return callback(Errors.Locked);
         }
 
         for (const fileToDelete of filesToDelete) {
@@ -564,24 +528,92 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
     // serverside copy
     async _copy(pathFrom: v2.Path, pathTo: v2.Path, ctx: v2.CopyInfo, callback: v2.ReturnCallback<boolean>): Promise<void> {
-        Log.info(".copy", pathFrom + " | " + pathTo);
+        const from = pathFrom.toString();
+        const to = pathTo.toString();
+        Log.info(".copy", from + " | " + to);
 
-        const sourceExists = this.fs.existsSync(pathFrom.toString());
-        const targetExists = this.fs.existsSync(pathTo.toString());
+        const sourceExists = this.fs.existsSync(from);
+        // Captured before anything is deleted: the library maps this boolean to 204 (the destination
+        // existed and was overwritten) vs 201 (a new destination was created), per RFC 4918 §10.5.1.
+        const overwritten = this.fs.existsSync(to);
 
-        if (!sourceExists || targetExists) {
+        if (from === to) {
             return callback(Errors.Forbidden);
         }
+        if (!sourceExists || (overwritten && !ctx.overwrite)) {
+            return callback(Errors.Forbidden);
+        }
+        if (this.lockBlock(to, ctx)) {
+            return callback(Errors.Locked);
+        }
 
-        const sourceStat = this.fs.statSync(pathFrom.toString());
+        if (overwritten) {
+            // Overwrite: T — the destination (file or whole tree) is deleted first, its chunks queued
+            // for deletion. Uploads of the destination (or below it) are superseded so they cannot
+            // resurrect it afterwards.
+            const replaced = this.fs.statSync(to).isFile() ? [to] : this.fs.getPathsRecursive(to);
+            for (const replacedPath of replaced) {
+                this.queueChunksForDeletion(this.fs.getFile(replacedPath).chunks);
+            }
+            this.fs.rmSync(to, { recursive: true });
+            this.client.getStaging().abortTree(to, new UploadAbortedError("Replaced by a copy to " + to, "superseded"));
+            this.client.markForUpload();
+        }
+
+        const sourceStat = this.fs.statSync(from);
 
         if (sourceStat.isDirectory()) {
-            let files = this.fs.getFilesWithPathRecursive(pathFrom.toString());
-            for (let oldPath in files) {
-                let newPath = pathTo.toString() + oldPath.substr(pathFrom.toString().length);
-                if (!await this.copyFile(new v2.Path(oldPath), new v2.Path(newPath))) {
-                    return callback(Errors.InvalidOperation);
+            // COPY Depth (RFC 4918 §10.5.1): 0 copies only the collection itself, 1 also its immediate
+            // members (files copied, sub-collections created empty), anything else — including the
+            // default when no Depth header is sent — copies recursively, creating empty sub-collections
+            // along the way.
+            // webdav-server never forwards the Depth header into CopyInfo (it always arrives as -1),
+            // so read the raw header here; an absent header means the COPY default (infinity).
+            const rawDepth = (ctx.context as unknown as { request?: IncomingMessage }).request?.headers.depth;
+            const depthHeader = rawDepth === undefined ? undefined : String(rawDepth).trim().toLowerCase();
+            const depth = depthHeader === "0" ? 0 : depthHeader === "1" ? 1 : depthHeader === undefined ? (ctx.depth ?? -1) : -1;
+            const childEntries = (dirPath: string) =>
+                this.fs.readdirSync(dirPath, { withFileTypes: true }) as unknown as Array<{ name: string | Buffer; isDirectory(): boolean }>;
+            const joinChild = (dirPath: string, name: string | Buffer) => (dirPath === "/" ? "" : dirPath) + "/" + String(name);
+
+            const copyTree = async (srcDir: string, dstDir: string): Promise<boolean> => {
+                this.fs.mkdirSync(dstDir, { recursive: true });
+                for (const entry of childEntries(srcDir)) {
+                    const childSrc = joinChild(srcDir, entry.name);
+                    const childDst = joinChild(dstDir, entry.name);
+                    if (entry.isDirectory()) {
+                        if (!await copyTree(childSrc, childDst)) {
+                            return false;
+                        }
+                    } else if (!await this.copyFile(new v2.Path(childSrc), new v2.Path(childDst))) {
+                        return false;
+                    }
                 }
+                return true;
+            };
+
+            let ok: boolean;
+            if (depth === 0) {
+                this.fs.mkdirSync(to, { recursive: true });
+                ok = true;
+            } else if (depth === 1) {
+                this.fs.mkdirSync(to, { recursive: true });
+                ok = true;
+                for (const entry of childEntries(from)) {
+                    const childSrc = joinChild(from, entry.name);
+                    const childDst = joinChild(to, entry.name);
+                    if (entry.isDirectory()) {
+                        this.fs.mkdirSync(childDst, { recursive: true });
+                    } else if (!await this.copyFile(new v2.Path(childSrc), new v2.Path(childDst))) {
+                        ok = false;
+                        break;
+                    }
+                }
+            } else {
+                ok = await copyTree(from, to);
+            }
+            if (!ok) {
+                return callback(Errors.InvalidOperation);
             }
         }
 
@@ -591,13 +623,22 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
             }
         }
 
-        return callback(undefined, true);
+        return callback(undefined, overwritten);
     }
 
     async _move(pathFrom: v2.Path, pathTo: v2.Path, ctx: v2.MoveInfo, callback: v2.ReturnCallback<boolean>): Promise<void> {
         const from = pathFrom.toString();
         const to = pathTo.toString();
         Log.info(".move", from, to, getContext(ctx));
+
+        {
+            const srcPaths = this.fs.existsSync(from) && this.fs.statSync(from).isDirectory()
+                ? [from, ...this.fs.getPathsRecursive(from)]
+                : [from];
+            if (this.anyLockBlocked([...srcPaths, to], ctx)) {
+                return callback(Errors.Locked);
+            }
+        }
 
         if (ctx.overwrite) {
             // Uploads of the file being replaced must stop before anything is removed, otherwise one of them
@@ -614,14 +655,12 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
 
         if(ctx.overwrite && targetExists){
-            const targetStat = this.fs.statSync(to);
-            if(targetStat.isFile()){
-                // The replaced content is not referenced anymore: delete its chunks as well.
-                this.queueChunksForDeletion(this.fs.getFile(to).chunks);
-                this.fs.rmSync(to, { force: true });
-            } else {
-                return callback(Errors.InvalidOperation);
+            // The replaced content (file or whole tree) is not referenced anymore: delete its chunks as well.
+            const replaced = this.fs.statSync(to).isFile() ? [to] : this.fs.getPathsRecursive(to);
+            for (const replacedPath of replaced) {
+                this.queueChunksForDeletion(this.fs.getFile(replacedPath).chunks);
             }
+            this.fs.rmSync(to, { recursive: true });
         }
 
         // Uploads still running for the source (or for anything below it) follow the file to its new path,
@@ -638,7 +677,8 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         }
         this.cleanupLocksAndProperties(pathFrom);
 
-        return callback(undefined, true);
+        // The boolean is the library's "destination existed and was overwritten" flag (204 vs 201).
+        return callback(undefined, targetExists);
     }
 
     _rename(pathFrom: v2.Path, newName: string, ctx: v2.RenameInfo, callback: v2.ReturnCallback<boolean>): void {
@@ -653,6 +693,10 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
         if (this.fs.existsSync(newPath)) {
             return callback(Errors.ResourceAlreadyExists);
+        }
+
+        if (this.lockBlock(oldPath, ctx) || this.lockBlock(newPath, ctx)) {
+            return callback(Errors.Locked);
         }
 
         this.locks.set(newPath, new LocalLockManager());
@@ -746,4 +790,218 @@ function getDeclaredSize(ctx: v2.OpenWriteStreamInfo): number | null {
     }
     // No HTTP request (an external context) or no Content-Length: fall back to what webdav-server estimated.
     return ctx.estimatedSize > 0 ? ctx.estimatedSize : null;
+}
+
+/* ----------------------------------------------------------------------------------------- */
+/* Preconditions middleware (mounted in front of the WebDAV endpoint)                        */
+/* ----------------------------------------------------------------------------------------- */
+
+/**
+ * Express middleware registered for the WebDAV mount *before* webdav-server's own handler. It covers
+ * the parts of HTTP that webdav-server does not implement itself:
+ *
+ *  - conditional GET/HEAD evaluation (RFC 9110 §13): `If-Match` and `If-Unmodified-Since` failures
+ *    answer 412, matching `If-None-Match` / `If-Modified-Since` answers 304 — the library never sends
+ *    an ETag and ignores these headers, so clients cannot revalidate against it at all as shipped;
+ *  - unsatisfiable ranges answer 416 with the complete length in `Content-Range` (RFC 9110 §14.2
+ *    says the server SHOULD send 416; the library clamps instead and returns an empty 206);
+ *  - a non-matching `If-Range` drops the Range header so the full representation is served (§13.1.5);
+ *  - a satisfiable single-range GET is answered here, by range: the provider then fetches only the
+ *    chunks overlapping the range, instead of the whole file being sliced by the library (multi-range
+ *    requests still go to the library);
+ *  - `OPTIONS` answers with an `Allow` list per resource kind: webdav-server omits MKCOL for existing
+ *    collections, although creating members sits behind that very method.
+ *
+ * Everything else (missing paths, collections, non-GET/HEAD methods) is passed through untouched.
+ * The ETag it sets is the same value `_etag` reports to PROPFIND: the modification time in ms, or
+ * `upload-<id>` while an upload of the file is in flight.
+ */
+export function createWebDavPreconditionsMiddleware(app: DICloudApp) {
+    return (req: Request, res: Response, next: NextFunction): void => {
+        const filePath = decodeMountRemainder(req.path);
+        if (!filePath) {
+            next();
+            return;
+        }
+        const fs = app.getFs();
+
+        if (req.method === "OPTIONS") {
+            const kind = !fs.pathExists(filePath) ? "missing"
+                : fs.statSync(filePath).isDirectory() ? "dir" : "file";
+            const allow = kind === "file"
+                ? "OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, PROPFIND, PROPPATCH, LOCK, UNLOCK"
+                : kind === "dir"
+                    ? "OPTIONS, MKCOL, DELETE, COPY, MOVE, PROPFIND, PROPPATCH, LOCK, UNLOCK"
+                    : "OPTIONS, MKCOL, PUT, LOCK, PROPFIND";
+            res.setHeader("Allow", allow);
+            res.setHeader("DAV", "1, 2");
+            res.setHeader("Content-Length", "0");
+            res.status(200).end();
+            return;
+        }
+
+        if (req.method !== "GET" && req.method !== "HEAD") {
+            next();
+            return;
+        }
+        if (!fs.pathExists(filePath) || !fs.statSync(filePath).isFile()) {
+            next();
+            return;
+        }
+
+        const file = fs.getFile(filePath);
+        const live = app.getStaging().getLive(filePath);
+        const etagHeader = `"${live ? `upload-${live.id}` : String(new Date(file.modified).getTime())}"`;
+        const modifiedSec = Math.floor((live ? live.createdAt : new Date(file.modified).getTime()) / 1000);
+        const size = live?.visibleSize ?? app.getProvider().plaintextSize(file);
+        res.setHeader("ETag", etagHeader);
+
+        const headers = req.headers;
+        // Evaluation order per RFC 9110 §13.2.2 (the If-Range/Range pair is handled below).
+        const ifMatch = headers["if-match"];
+        if (ifMatch !== undefined) {
+            if (!etagListMatches(String(ifMatch), etagHeader, true)) {
+                res.status(412).end();
+                return;
+            }
+        } else {
+            const since = parseHttpDateSeconds(headers["if-unmodified-since"]);
+            if (since !== null && modifiedSec > since) {
+                res.status(412).end();
+                return;
+            }
+        }
+
+        const ifNoneMatch = headers["if-none-match"];
+        if (ifNoneMatch !== undefined) {
+            if (etagListMatches(String(ifNoneMatch), etagHeader, false)) {
+                res.status(304).end();
+                return;
+            }
+        } else {
+            const since = parseHttpDateSeconds(headers["if-modified-since"]);
+            if (since !== null && modifiedSec <= since) {
+                res.status(304).end();
+                return;
+            }
+        }
+
+        const range = headers.range;
+        if (typeof range === "string" && range.trim() !== "") {
+            const ifRange = headers["if-range"];
+            if (ifRange !== undefined && !ifRangeMatches(String(ifRange), etagHeader, modifiedSec)) {
+                // The validator does not match: ignore the Range header entirely (full representation).
+                delete req.headers.range;
+            } else if (rangeIsUnsatisfiable(range, size)) {
+                res.setHeader("Content-Range", `bytes */${size}`);
+                res.status(416).end();
+                return;
+            }
+        }
+
+        if (req.method === "GET" && typeof req.headers.range === "string") {
+            const parsed = parseRangeHeader(req.headers.range, size);
+            if (parsed && parsed !== "unsatisfiable") {
+                void sendHttpFile(app, req, res, filePath, { etag: etagHeader }).catch((err) => {
+                    Log.error("[WebdavFileSystem]", "Ranged GET failed for " + filePath, err ?? "");
+                    if (!res.headersSent) {
+                        res.status(500).end();
+                    } else {
+                        res.destroy();
+                    }
+                });
+                return;
+            }
+        }
+
+        next();
+    };
+}
+
+function decodeMountRemainder(input: string): string | null {
+    let decoded: string;
+    try {
+        decoded = decodeURIComponent(input);
+    } catch {
+        return null;
+    }
+    if (decoded.includes(String.fromCharCode(0))) {
+        return null;
+    }
+    const normalized = path.posix.normalize(decoded.replace(/\\/g, "/"));
+    if (normalized === "" || normalized === ".") {
+        return "/";
+    }
+    return normalized.startsWith("/") ? normalized : "/" + normalized;
+}
+
+function parseHttpDateSeconds(value: string | string[] | undefined): number | null {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const ms = Date.parse(value);
+    return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
+}
+
+/**
+ * Whether any entry of an If-Match / If-None-Match list matches the current ETag. `*` matches because
+ * this runs only for a selected representation that exists. Strong comparison (If-Match) requires the
+ * exact quoted form, so a weak `W/"…"` entry never matches; weak comparison (If-None-Match) strips
+ * the weak prefix from both sides.
+ */
+function etagListMatches(headerValue: string, etagHeader: string, strong: boolean): boolean {
+    for (const raw of headerValue.split(",")) {
+        const entry = raw.trim();
+        if (entry === "*") {
+            return true;
+        }
+        if (strong ? entry === etagHeader : entry.replace(/^W\//i, "") === etagHeader) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function ifRangeMatches(value: string, etagHeader: string, modifiedSec: number): boolean {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('"') || trimmed.startsWith("W/")) {
+        return trimmed === etagHeader;
+    }
+    const date = parseHttpDateSeconds(trimmed);
+    return date !== null && modifiedSec <= date;
+}
+
+/**
+ * True when every range-spec of a `Range: bytes=…` header is unsatisfiable for a representation of
+ * `size` bytes (RFC 9110 §14.1/§14.2). Malformed headers and unsupported units return false — the
+ * Range header is then left for the downstream handler to deal with.
+ */
+function rangeIsUnsatisfiable(range: string, size: number): boolean {
+    const match = /^bytes=(.+)$/i.exec(range.trim());
+    if (!match) {
+        return false;
+    }
+    let sawSpec = false;
+    for (const part of match[1].split(",")) {
+        const spec = /^\s*(\d*)-(\d*)\s*$/.exec(part);
+        if (!spec || (spec[1] === "" && spec[2] === "")) {
+            return false;
+        }
+        sawSpec = true;
+        if (spec[1] === "") {
+            // Suffix range: satisfiable when there is at least one byte to take from the end.
+            if (Number.parseInt(spec[2], 10) > 0 && size > 0) {
+                return false;
+            }
+            continue;
+        }
+        const start = Number.parseInt(spec[1], 10);
+        if (spec[2] !== "" && start > Number.parseInt(spec[2], 10)) {
+            return false; // invalid range-spec: ignore the header
+        }
+        if (start < size) {
+            return false; // this spec can be served (its end is clamped downstream)
+        }
+    }
+    return sawSpec;
 }

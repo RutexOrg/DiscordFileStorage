@@ -1,5 +1,5 @@
 import path from "path";
-import BaseProvider from "./BaseProvider.js";
+import BaseProvider, { type IByteRange } from "./BaseProvider.js";
 import HttpStreamPool from '../HttpStreamPool.js';
 
 import { TextChannel } from "discord.js";
@@ -7,6 +7,7 @@ import { Writable, Readable } from "stream";
 import { truncate } from "../helper/utils.js";
 import { IFile } from "../file/IFile.js";
 import { createMultipartEnvelope } from "./MultipartBody.js";
+import type DICloudApp from "../DICloudApp.js";
 
 import Log from "../Log.js";
 
@@ -16,6 +17,16 @@ export const ENCRYPTION_OVERHEAD = 16; // 16 bytes for encryption metadata
 export const MAX_CHUNK_SIZE = (MAX_MB_CHUNK_SIZE * 1000 * 1000) - ENCRYPTION_OVERHEAD;
 
 export default class DiscordFileProvider extends BaseProvider {
+    /** Plaintext bytes per provider chunk (and per encryption record). Defaults to the Discord limit; tests use smaller values. */
+    private readonly chunkSize: number;
+
+    constructor(app: DICloudApp, chunkSize: number = MAX_CHUNK_SIZE) {
+        super(app);
+        if (!Number.isInteger(chunkSize) || chunkSize <= ENCRYPTION_OVERHEAD) {
+            throw new Error("Invalid provider chunk size: " + chunkSize);
+        }
+        this.chunkSize = chunkSize;
+    }
 
     /**
      * Sends one complete multipart body that already lives in a memory buffer.
@@ -57,8 +68,8 @@ export default class DiscordFileProvider extends BaseProvider {
         Log.info(`[${file.name}] Chunk ${chunkNumber} added.`);
     }
 
-    public async createRawReadStream(file: IFile): Promise<Readable> {
-        return (await (new HttpStreamPool(file).getDownloadStream(async (id) => {
+    public async createRawReadStream(file: IFile, range?: IByteRange): Promise<Readable> {
+        return (await (new HttpStreamPool(file, range).getDownloadStream(async (id) => {
             return (await this.client.getFilesChannel().messages.fetch(id)).attachments.first()!.url;
         })));
     }
@@ -107,7 +118,7 @@ export default class DiscordFileProvider extends BaseProvider {
             // The payload is copied directly into its final place in the body, so no full-chunk concat is
             // needed when the chunk is sent. The buffer is reused for every chunk: only one allocation per
             // stream (and one chunk of live memory), no matter how large the file is.
-            const needed = envelope.header.length + MAX_CHUNK_SIZE + envelope.trailer.length;
+            const needed = envelope.header.length + this.chunkSize + envelope.trailer.length;
             if (!body || body.length < needed) {
                 body = Buffer.allocUnsafe(needed);
             }
@@ -158,13 +169,13 @@ export default class DiscordFileProvider extends BaseProvider {
                     openNextChunk();
                 }
 
-                const take = Math.min(data.length - offset, MAX_CHUNK_SIZE - payloadSize);
+                const take = Math.min(data.length - offset, this.chunkSize - payloadSize);
                 data.copy(body!, headerLength + payloadSize, offset, offset + take);
                 payloadSize += take;
                 totalFileSize += take;
                 offset += take;
 
-                if (payloadSize === MAX_CHUNK_SIZE) {
+                if (payloadSize === this.chunkSize) {
                     await sendCurrentChunk();
                 }
             }
@@ -232,10 +243,10 @@ export default class DiscordFileProvider extends BaseProvider {
     }
 
     calculateProviderMaxSize(): number {
-        return MAX_CHUNK_SIZE;
+        return this.chunkSize;
     }
 
     calculateSavedFileSize(): number {
-        return MAX_CHUNK_SIZE + ENCRYPTION_OVERHEAD;
+        return this.chunkSize + ENCRYPTION_OVERHEAD;
     }
 }

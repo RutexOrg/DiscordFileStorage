@@ -28,7 +28,7 @@ process.env["DICLOUD_LOG"] ??= "silent";
  * the staging timers are unref'd by design, which is fine next to a listening HTTP server but lets a bare
  * test process exit early.
  */
-type TestFn = () => void | Promise<void>;
+type TestFn = () => void | boolean | Promise<void | boolean>;
 
 function withFilter(name: string, fn: TestFn): TestFn {
     // TEST_ONLY=<part of the name> runs just the matching tests.
@@ -38,11 +38,16 @@ function withFilter(name: string, fn: TestFn): TestFn {
     return fn;
 }
 
+/** bun:test ignores a test function's return value at runtime, but its types only admit promise/void. */
+function asBunTest(fn: TestFn): (done: (err?: unknown) => void) => Promise<unknown> {
+    return fn as unknown as (done: (err?: unknown) => void) => Promise<unknown>;
+}
+
 export const test = Object.assign(
-    (name: string, fn: TestFn, timeoutMs = 30_000) => bunTest(name, withFilter(name, fn), timeoutMs),
+    (name: string, fn: TestFn, timeoutMs = 30_000) => bunTest(name, asBunTest(withFilter(name, fn)), timeoutMs),
     {
-        only: (name: string, fn: TestFn, timeoutMs = 30_000) => bunTest.only(name, withFilter(name, fn), timeoutMs),
-        skip: (name: string, fn: TestFn, timeoutMs = 30_000) => bunTest.skip(name, withFilter(name, fn), timeoutMs),
+        only: (name: string, fn: TestFn, timeoutMs = 30_000) => bunTest.only(name, asBunTest(withFilter(name, fn)), timeoutMs),
+        skip: (name: string, fn: TestFn, timeoutMs = 30_000) => bunTest.skip(name, asBunTest(withFilter(name, fn)), timeoutMs),
     },
 );
 
@@ -441,10 +446,6 @@ export const DEFAULT_BOOT_PARAMS: Omit<IBootParams, "discordClient" | "stagingDi
     webdavPort: 0,
     startWebdavServer: true,
     enableHttps: false,
-    enableAuth: false,
-    users: "",
-    enableEncrypt: false,
-    encryptPassword: "",
     saveTimeout: 30,
     saveToDisk: false,
     // Tests stage in their own temp folder; the default disk fallback must not replace it on hosts whose
@@ -576,6 +577,68 @@ export function mkcol(baseUrl: string, filePath: string): Promise<HttpResponse> 
 /** MOVE of a WebDAV path; `overwrite` defaults to true, as most clients send it. */
 export function move(baseUrl: string, from: string, to: string, overwrite = true): Promise<HttpResponse> {
     return request(baseUrl, "MOVE", "/dav" + from, { headers: { Destination: baseUrl + "/dav" + to, Overwrite: overwrite ? "T" : "F" } });
+}
+
+/**
+ * PUTs slowly to an arbitrary URL path (not just /dav) and destroys the socket after `abortAfterBytes`
+ * (or when `abortWhen` turns true). Resolves to "aborted" when the socket died before an answer arrived.
+ * For panel/HTTP endpoint uploads; `putSlowly` below is the WebDAV-shaped twin.
+ */
+export function putSlowlyTo(
+    baseUrl: string,
+    urlPath: string,
+    data: Buffer,
+    options: {
+        chunkSize?: number;
+        delayMs?: number;
+        abortAfterBytes?: number;
+        abortWhen?: () => boolean;
+        pauseAfterBytes?: number;
+        pauseMs?: number;
+        chunked?: boolean;
+    } = {},
+): Promise<HttpResponse | "aborted"> {
+    return new Promise((resolve, reject) => {
+        let aborted = false;
+        let answered = false;
+        const req = http.request(baseUrl + urlPath, {
+            method: "PUT",
+            headers: options.chunked ? {} : { "Content-Length": String(data.length) },
+        }, (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () => {
+                answered = true;
+                resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) });
+            });
+        });
+        req.on("error", (err) => (aborted ? resolve("aborted") : reject(err)));
+        (async () => {
+            const chunkSize = options.chunkSize ?? 64 * 1024;
+            for (let offset = 0; offset < data.length; offset += chunkSize) {
+                if (answered) {
+                    return;
+                }
+                const sent = Math.min(offset + chunkSize, data.length);
+                req.write(data.subarray(offset, sent));
+                const abortNow = (options.abortAfterBytes !== undefined && sent >= options.abortAfterBytes)
+                    || options.abortWhen?.() === true;
+                if (abortNow) {
+                    aborted = true;
+                    await sleep(20);
+                    req.destroy();
+                    return;
+                }
+                if (options.delayMs) {
+                    await sleep(options.delayMs);
+                }
+                if (options.pauseAfterBytes !== undefined && sent === options.pauseAfterBytes && options.pauseMs) {
+                    await sleep(options.pauseMs);
+                }
+            }
+            req.end();
+        })().catch(reject);
+    });
 }
 
 /**

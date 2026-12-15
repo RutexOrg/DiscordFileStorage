@@ -23,6 +23,15 @@ export interface IDelayedDeletionEntry {
     message: string;
 }
 
+/**
+ * An inclusive byte range. For {@link BaseProvider.createReadStream} the offsets are plaintext offsets;
+ * for `createRawReadStream` they are offsets into the stored (possibly encrypted) byte stream.
+ */
+export interface IByteRange {
+    start: number;
+    end: number;
+}
+
 export default abstract class BaseProvider {
     private static readonly KEY_CACHE_LIMIT = 64;
 
@@ -123,9 +132,23 @@ export default abstract class BaseProvider {
         return key;
     }
 
-    private async createReadStreamWithDecryption(file: IFile): Promise<Readable> {
-        const readStream = await this.createRawReadStream(file);
-        return this.decryptStagedStream(readStream, file);
+    private async createReadStreamWithDecryption(file: IFile, range?: IByteRange): Promise<Readable> {
+        if (!range) {
+            const readStream = await this.createRawReadStream(file);
+            return this.decryptStagedStream(readStream, file);
+        }
+        // Only the encryption records overlapping the plaintext range are fetched from the provider.
+        // Records are fixed-size and restart with the same IV (the file format), so a record can be
+        // decrypted on its own; the exact range is then cut out of the decrypted records.
+        const plainRecord = this.calculateProviderMaxSize();
+        const savedRecord = this.calculateSavedFileSize();
+        const firstRecord = Math.floor(range.start / plainRecord);
+        const lastRecord = Math.floor(range.end / plainRecord);
+        const cipherStart = firstRecord * savedRecord;
+        const cipherEnd = Math.min(file.size - 1, (lastRecord + 1) * savedRecord - 1);
+        const rawStream = await this.createRawReadStream(file, { start: cipherStart, end: cipherEnd });
+        const decrypted = this.decryptStagedStream(rawStream, file);
+        return sliceByteRange(decrypted, range.start - firstRecord * plainRecord, range.end - range.start + 1);
     }
 
 
@@ -226,8 +249,10 @@ export default abstract class BaseProvider {
     /**
      * Method that should provide raw read stream for downloading files from provider. Only basic read stream from provider, no decryption or anything else.
      * @param file - File which should be downloaded.
+     * @param range - Optional inclusive range of the *stored* bytes. A provider that can seek fetches
+     *   only the provider chunks overlapping it; the stream then holds exactly those bytes.
      */
-    public abstract createRawReadStream(file: IFile): Promise<Readable>;
+    public abstract createRawReadStream(file: IFile, range?: IByteRange): Promise<Readable>;
     /**
      * Method that should provide raw write stream for uploading files to provider. Only basic write stream to provider, no encryption or anything else.
      * @param file - File which should be uploaded.
@@ -242,6 +267,19 @@ export default abstract class BaseProvider {
     abstract calculateProviderMaxSize(): number;
     abstract calculateSavedFileSize(): number;
 
+    /**
+     * Plaintext size of a stored file. Encrypted files carry one 16-byte GCM tag per encryption
+     * *record* — not per provider chunk (chunk boundaries need not align with record boundaries) — so
+     * the record count is derived from the stored size and the saved record size.
+     */
+    public plaintextSize(file: IFile): number {
+        if (!file.encrypted || file.size === 0) {
+            return file.size;
+        }
+        const records = Math.max(1, Math.ceil((file.size - 16) / this.calculateSavedFileSize()));
+        return Math.max(0, file.size - 16 * records);
+    }
+
 
     /* ----------------------------------------------------------------------------------------- */
 
@@ -253,12 +291,12 @@ export default abstract class BaseProvider {
      * @param file 
      * @returns 
      */
-    async createReadStream(file: IFile): Promise<Readable> {
+    async createReadStream(file: IFile, range?: IByteRange): Promise<Readable> {
         if (file.encrypted) {
-            return await this.createReadStreamWithDecryption(file);
+            return await this.createReadStreamWithDecryption(file, range);
         }
 
-        return await this.createRawReadStream(file);
+        return await this.createRawReadStream(file, range);
     }
 
     /**
@@ -307,7 +345,7 @@ export default abstract class BaseProvider {
      */
     public async downloadFile(file: IFile): Promise<Buffer> {
         const stream = await this.createReadStream(file);
-        const size = file.encrypted ? file.size - (16 * file.chunks.length) : file.size;
+        const size = this.plaintextSize(file);
 
         return new Promise((resolve, reject) => {
             const buffer = new MutableBuffer(size);
@@ -326,4 +364,32 @@ export default abstract class BaseProvider {
         });
     }
 
+}
+/** A read stream limited to `length` bytes after discarding the first `skip` bytes, without buffering. */
+export function sliceByteRange(source: Readable, skip: number, length: number): Readable {
+    if (length <= 0) {
+        source.destroy();
+        return Readable.from([]);
+    }
+    async function* slice(): AsyncGenerator<Buffer> {
+        let skipped = 0;
+        let sent = 0;
+        for await (const chunk of source) {
+            let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+            if (skipped < skip) {
+                const drop = Math.min(buf.length, skip - skipped);
+                buf = buf.subarray(drop);
+                skipped += drop;
+            }
+            if (buf.length > 0) {
+                const take = Math.min(buf.length, length - sent);
+                yield buf.subarray(0, take);
+                sent += take;
+                if (sent >= length) {
+                    break;
+                }
+            }
+        }
+    }
+    return Readable.from(slice(), { objectMode: false });
 }

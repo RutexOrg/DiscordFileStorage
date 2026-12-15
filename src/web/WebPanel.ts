@@ -3,7 +3,18 @@ import archiver from "archiver";
 import path from "path";
 
 import DICloudApp from "../DICloudApp.js";
-import { IEntry } from "../file/VolumeEx.js";
+import {
+    escapeHtml,
+    handleHttpUpload,
+    isRcloneRequest,
+    normalizeVirtualPath,
+    redirectToDirectory,
+    safeRequestPath,
+    sendDirectoryListing,
+    sendHttpFile,
+    serveMountPath,
+    wantsDirectoryListing,
+} from "./HttpEndpoint.js";
 
 /**
  * Registers the small HTTP file browser and the on-demand ZIP download on top of an express app.
@@ -17,12 +28,15 @@ export function registerWebPanel(
     web: express.Application,
     relativePath: string,
     zipConcurrency?: number,
+    httpPath: string = "http",
 ): void {
     const concurrency = Math.max(1, zipConcurrency || 5);
 
     // JSON listing endpoint used by the AJAX-driven UI.
     web.get("/api/list", async (req, res) => {
-        const requestedPath = safeRequestPath((req.query.path as string) || "/");
+        // `path` arrives already decoded by the query parser: normalize without decoding again, or a
+        // name that legitimately contains `%` would be corrupted.
+        const requestedPath = normalizeVirtualPath((req.query.path as string) || "/");
         if (!requestedPath) {
             res.status(400).json({ error: "Invalid path" });
             return;
@@ -39,13 +53,61 @@ export function registerWebPanel(
             path: requestedPath,
             parent: parentPath,
             size: folderSize,
-            files: files.map((f) => ({ name: f.name, file: !!f.file, size: f.size, created: f.created, modified: f.modified })),
+            files: files.map((f) => {
+                let size = f.size;
+                if (f.file) {
+                    // An upload still being flushed has a size-0 placeholder entry: show the size the
+                    // file is going to have, like the WebDAV listing does.
+                    const full = (requestedPath === "/" ? "" : requestedPath) + "/" + f.name;
+                    size = app.getStaging().getLive(full)?.visibleSize ?? size;
+                }
+                return { name: f.name, file: !!f.file, size, created: f.created, modified: f.modified };
+            }),
         });
     });
 
+    // Raw-body upload used by the panel UI: PUT /api/upload?path=/folder/name.bin with the file as the
+    // body. The answer already arrives once the bytes are on disk (the provider flush continues in the
+    // background, like for a WebDAV PUT), so the XHR upload progress tracks the network side.
+    web.put("/api/upload", async (req, res) => {
+        const targetPath = normalizeVirtualPath((req.query.path as string) || "");
+        if (!targetPath) {
+            res.status(400).json({ error: "Missing or invalid path" });
+            return;
+        }
+        await handleHttpUpload(app, req, res, targetPath);
+    });
+
+    // Dedicated plain-HTTP mount for rclone and curl (default /http, see HTTP_PATH). Registered before
+    // the ZIP route so that a real file called `*.zip` is served as a file there, not as an archive.
+    const mount = (httpPath || "").replace(/^\/+|\/+$/g, "");
+    if (mount && mount !== relativePath) {
+        const prefix = "/" + mount;
+        web.use(prefix, async (req, res, next) => {
+            const virtualPath = safeRequestPath(req.path);
+            if (!virtualPath) {
+                res.status(400).send("Invalid path");
+                return;
+            }
+            try {
+                await serveMountPath(app, req, res, virtualPath, prefix);
+            } catch (err) {
+                next(err);
+            }
+        });
+    } else if (mount) {
+        LogSafe("HTTP_PATH is the same as WEBDAV_PATH (/" + mount + "); the dedicated HTTP mount is disabled, the root endpoint still serves rclone.");
+    }
+
     // ZIP download of a folder (or a single file). Streams are opened in batches so that a folder with
     // hundreds of files never holds hundreds of open read streams / concurrent provider downloads.
-    web.get(/.*\.zip$/, async (req, res) => {
+    // HEAD and rclone requests are passed through: rclone asks for `*.zip` files by name and must get
+    // the file itself (with its real size), not an archive of the same-named folder.
+    web.get(/.*\.zip$/, async (req, res, next) => {
+        if (req.method.toUpperCase() === "HEAD" || isRcloneRequest(req)) {
+            next();
+            return;
+        }
         const requestedPath = safeRequestPath(req.path.endsWith(".zip") ? req.path.slice(0, -4) : req.path);
         if (!requestedPath) {
             res.status(400).send("Invalid path");
@@ -103,8 +165,21 @@ export function registerWebPanel(
         zip.finalize();
     });
 
-    // Plain file listing page (shell; content loaded via AJAX).
-    web.get("/*", async (req, res) => {
+    // Raw-body upload straight onto the panel root: PUT /folder/name.bin (the same endpoint rclone
+    // reads from). Parent folders are created as needed.
+    web.put("/*", async (req, res, next) => {
+        const virtualPath = safeRequestPath(req.path);
+        if (!virtualPath || virtualPath.startsWith("/api/")) {
+            next();
+            return;
+        }
+        await handleHttpUpload(app, req, res, virtualPath);
+    });
+
+    // Everything else on the root: a file is served as itself (the direct-download URL the README
+    // promises, and what rclone's http backend expects), a folder is either the panel page for
+    // browsers or the rclone-parseable listing for rclone/curl.
+    web.get("/*", async (req, res, next) => {
         const requestedPath = safeRequestPath(req.path);
         if (!requestedPath) {
             res.status(400).send("Invalid path");
@@ -117,39 +192,31 @@ export function registerWebPanel(
             return;
         }
 
-        res.send(buildShellHtml(relativePath));
-    });
-}
+        try {
+            if (app.getFs().statSync(requestedPath).isFile()) {
+                await sendHttpFile(app, req, res, requestedPath);
+                return;
+            }
 
-function safeRequestPath(input: string): string | null {
-    let decoded: string;
-    try {
-        decoded = decodeURIComponent(input);
-    } catch {
-        return null;
-    }
-    const normalized = path.posix.normalize(decoded.replace(/\\/g, "/"));
-    if (normalized.includes("\u0000")) {
-        return null;
-    }
-    if (normalized === "" ) {
-        return "/";
-    }
-    return normalized;
+            if (wantsDirectoryListing(req)) {
+                if (!req.path.endsWith("/") && requestedPath !== "/") {
+                    redirectToDirectory(req, res, requestedPath, "");
+                    return;
+                }
+                sendDirectoryListing(app, req, res, requestedPath);
+                return;
+            }
+
+            res.send(buildShellHtml(relativePath));
+        } catch (err) {
+            next(err);
+        }
+    });
 }
 
 function LogSafe(...args: unknown[]): void {
     // eslint-disable-next-line no-console
     console.log(...args);
-}
-
-function escapeHtml(value: string): string {
-    return value
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
 }
 
 function buildShellHtml(relativePath: string): string {
@@ -185,6 +252,17 @@ function buildShellHtml(relativePath: string): string {
                 <button type="button" id="btn-refresh" class="nav-btn">
                     ${refreshIcon()} Refresh
                 </button>
+                <button type="button" id="btn-upload" class="nav-btn nav-btn-indigo">
+                    ${uploadIcon()} Upload files
+                </button>
+                <button type="button" id="btn-upload-folder" class="nav-btn nav-btn-indigo">
+                    ${folderUploadIcon()} Upload folder
+                </button>
+                <button type="button" id="btn-new-folder" class="nav-btn">
+                    ${folderPlusIcon()} New folder
+                </button>
+                <input type="file" id="input-files" class="hidden" multiple />
+                <input type="file" id="input-folder" class="hidden" multiple webkitdirectory directory />
                 <a id="btn-zip" href="#" class="nav-btn nav-btn-emerald hidden">
                     ${downloadIcon()} Download ZIP
                 </a>
@@ -227,6 +305,21 @@ function buildShellHtml(relativePath: string): string {
         </div>
     </div>
 
+    <div id="drop-overlay" class="hidden fixed inset-0 z-40 bg-[#0a0f1e]/80 backdrop-blur-sm items-center justify-center pointer-events-none">
+        <div class="border-2 border-dashed border-indigo-400/70 rounded-3xl px-12 py-10 text-center bg-[#0f172a]/90 shadow-2xl">
+            <div class="text-xl font-bold text-slate-100 mb-1">Drop to upload</div>
+            <div id="drop-hint" class="text-sm text-slate-400">/</div>
+        </div>
+    </div>
+
+    <div id="upload-panel" class="hidden fixed bottom-4 right-4 z-30 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-[#1e293b] bg-[#0f172a]/95 shadow-2xl overflow-hidden">
+        <div class="flex items-center justify-between px-4 py-2.5 bg-slate-800/80 border-b border-[#1e293b]">
+            <span class="text-sm font-semibold text-slate-200">Uploads</span>
+            <button type="button" id="btn-upload-close" class="text-slate-400 hover:text-white text-lg leading-none px-1" title="Hide">&times;</button>
+        </div>
+        <ul id="upload-list" class="max-h-72 overflow-y-auto divide-y divide-slate-800"></ul>
+    </div>
+
     <style>
         .nav-btn {
             display: inline-flex; align-items: center; gap: 0.375rem;
@@ -241,6 +334,8 @@ function buildShellHtml(relativePath: string): string {
         .nav-btn:focus { outline: none; box-shadow: 0 0 0 3px rgba(99,102,241,0.35); }
         .nav-btn-emerald { color: #6ee7b7; border-color: #10b981; background: rgba(16,185,129,0.12); }
         .nav-btn-emerald:hover { background: rgba(16,185,129,0.22); color: #a7f3d0; }
+        .nav-btn-indigo { color: #c7d2fe; border-color: #6366f1; background: rgba(99,102,241,0.14); }
+        .nav-btn-indigo:hover { background: rgba(99,102,241,0.26); color: #e0e7ff; }
         .row-link { display: inline-flex; align-items: center; gap: 0.5rem; }
         .skeleton-row td { height: 3.5rem; }
         .row-fade { animation: rowFade .45s ease both; }
@@ -275,6 +370,15 @@ function buildShellHtml(relativePath: string): string {
         const btnParent = document.getElementById("btn-parent");
         const btnRefresh = document.getElementById("btn-refresh");
         const btnZip = document.getElementById("btn-zip");
+        const btnUpload = document.getElementById("btn-upload");
+        const btnUploadFolder = document.getElementById("btn-upload-folder");
+        const btnNewFolder = document.getElementById("btn-new-folder");
+        const inputFiles = document.getElementById("input-files");
+        const inputFolder = document.getElementById("input-folder");
+        const dropOverlay = document.getElementById("drop-overlay");
+        const dropHint = document.getElementById("drop-hint");
+        const uploadPanel = document.getElementById("upload-panel");
+        const uploadList = document.getElementById("upload-list");
 
         function esc(s) {
             return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
@@ -367,6 +471,8 @@ function buildShellHtml(relativePath: string): string {
             tbody.style.opacity = "0";
             tbody.innerHTML = (rows || '<tr class="bg-slate-900"><td colspan="6" class="px-6 py-8 text-center text-slate-500">Empty folder</td></tr>') + pad;
             requestAnimationFrame(function () { requestAnimationFrame(function () { tbody.style.opacity = "1"; }); });
+
+            dropHint.textContent = "to " + data.path;
 
             // parent button
             btnParent.onclick = function () { load(data.parent || "/", true); };
@@ -462,6 +568,257 @@ function buildShellHtml(relativePath: string): string {
             });
         });
 
+
+        /* --------------------------------------------------------------------------------- */
+        /* Uploads: raw-body PUT to /api/upload?path=... (the server streams it into the same  */
+        /* staging/commit pipeline as a WebDAV PUT and answers once the bytes are on disk).    */
+        /* --------------------------------------------------------------------------------- */
+        const uploadItems = [];
+        const activeUploads = new Map();
+        const UPLOAD_CONCURRENCY = 2;
+
+        function fmtBytes(n) {
+            if (n == null) return "—";
+            if (n < 1024) return n + " B";
+            if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+            if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
+            return (n / 1024 / 1024 / 1024).toFixed(1) + " GB";
+        }
+
+        function targetPathFor(item) {
+            const base = item.basePath === "/" ? "" : item.basePath;
+            return base + "/" + item.relPath;
+        }
+
+        function enqueueUploads(items) {
+            if (!items.length) return;
+            items.forEach(function (it) {
+                uploadItems.push(Object.assign({ status: "queued", loaded: 0, total: it.file.size, error: "", xhr: null }, it));
+            });
+            uploadPanel.classList.remove("hidden");
+            renderUploads();
+            pumpUploads();
+        }
+
+        function pumpUploads() {
+            for (let i = 0; i < uploadItems.length && activeUploads.size < UPLOAD_CONCURRENCY; i++) {
+                if (uploadItems[i].status === "queued") startUpload(uploadItems[i]);
+            }
+        }
+
+        function startUpload(item) {
+            item.status = "uploading";
+            activeUploads.set(item, item);
+            const xhr = new XMLHttpRequest();
+            item.xhr = xhr;
+            xhr.open("PUT", "/api/upload?path=" + encodeURIComponent(targetPathFor(item)), true);
+            xhr.upload.onprogress = function (e) {
+                item.loaded = e.loaded;
+                if (e.lengthComputable) item.total = e.total;
+                renderUploads();
+            };
+            xhr.onload = function () {
+                activeUploads.delete(item);
+                item.xhr = null;
+                if (xhr.status >= 200 && xhr.status < 300) {
+                    item.status = "done";
+                    item.loaded = item.file.size;
+                } else {
+                    item.status = "error";
+                    item.error = uploadErrorText(xhr);
+                }
+                renderUploads();
+                pumpUploads();
+                if (item.status === "done" && item.basePath === currentPath) load(currentPath, false);
+            };
+            xhr.onerror = function () {
+                activeUploads.delete(item);
+                item.xhr = null;
+                item.status = "error";
+                item.error = "Network error";
+                renderUploads();
+                pumpUploads();
+            };
+            xhr.onabort = function () {
+                activeUploads.delete(item);
+                item.xhr = null;
+                item.status = "cancelled";
+                renderUploads();
+                pumpUploads();
+            };
+            renderUploads();
+            xhr.send(item.file);
+        }
+
+        function uploadErrorText(xhr) {
+            try {
+                const j = JSON.parse(xhr.responseText);
+                if (j && j.error) return String(j.error);
+            } catch (e) {}
+            return "HTTP " + xhr.status;
+        }
+
+        function renderUploads() {
+            if (!uploadItems.length) {
+                uploadPanel.classList.add("hidden");
+                return;
+            }
+            uploadPanel.classList.remove("hidden");
+            uploadList.innerHTML = uploadItems.map(function (item, idx) {
+                const pct = item.total > 0 ? Math.min(100, Math.round((item.loaded / item.total) * 100)) : (item.status === "done" ? 100 : 0);
+                const barColor = (item.status === "error" || item.status === "cancelled") ? "bg-red-500" : (item.status === "done" ? "bg-emerald-500" : "bg-indigo-500");
+                const statusText = item.status === "done" ? "Done"
+                    : item.status === "error" ? esc(item.error || "Failed")
+                    : item.status === "cancelled" ? "Cancelled"
+                    : item.status === "queued" ? "Queued"
+                    : fmtBytes(item.loaded) + " / " + fmtBytes(item.file.size) + " (" + pct + "%)";
+                const cancelBtn = (item.status === "queued" || item.status === "uploading")
+                    ? '<button type="button" data-cancel="' + idx + '" class="text-xs text-slate-400 hover:text-red-300 font-semibold shrink-0">Cancel</button>'
+                    : "";
+                return '<li class="px-4 py-2.5">' +
+                    '<div class="flex items-center justify-between gap-2 mb-1.5">' +
+                    '<span class="text-xs font-medium text-slate-200 truncate" title="' + esc(item.relPath) + '">' + esc(item.relPath) + '</span>' + cancelBtn +
+                    '</div>' +
+                    '<div class="h-1.5 rounded-full bg-slate-700/70 overflow-hidden mb-1"><div class="h-full ' + barColor + ' transition-all" style="width:' + pct + '%"></div></div>' +
+                    '<div class="text-[11px] text-slate-400">' + statusText + '</div>' +
+                    '</li>';
+            }).join("");
+        }
+
+        uploadList.addEventListener("click", function (e) {
+            const btn = e.target && e.target.closest ? e.target.closest("[data-cancel]") : null;
+            if (!btn) return;
+            const item = uploadItems[Number(btn.getAttribute("data-cancel"))];
+            if (!item) return;
+            if (item.status === "queued") {
+                item.status = "cancelled";
+                renderUploads();
+            } else if (item.xhr) {
+                item.xhr.abort();
+            }
+        });
+
+        document.getElementById("btn-upload-close").addEventListener("click", function () {
+            for (let i = uploadItems.length - 1; i >= 0; i--) {
+                if (uploadItems[i].status !== "queued" && uploadItems[i].status !== "uploading") uploadItems.splice(i, 1);
+            }
+            renderUploads();
+        });
+
+        btnUpload.addEventListener("click", function () { inputFiles.click(); });
+        btnUploadFolder.addEventListener("click", function () { inputFolder.click(); });
+
+        function filesFromSelection(list) {
+            const out = [];
+            Array.prototype.forEach.call(list || [], function (f) {
+                out.push({ file: f, relPath: f.webkitRelativePath || f.name, basePath: currentPath });
+            });
+            return out;
+        }
+
+        inputFiles.addEventListener("change", function () {
+            enqueueUploads(filesFromSelection(inputFiles.files));
+            inputFiles.value = "";
+        });
+        inputFolder.addEventListener("change", function () {
+            enqueueUploads(filesFromSelection(inputFolder.files));
+            inputFolder.value = "";
+        });
+
+        btnNewFolder.addEventListener("click", async function () {
+            const name = window.prompt("New folder name in " + currentPath);
+            if (!name) return;
+            const clean = name.trim();
+            if (!clean || clean.indexOf("/") >= 0 || clean === "." || clean === "..") {
+                window.alert("Please enter a single folder name.");
+                return;
+            }
+            const target = (currentPath === "/" ? "" : currentPath) + "/" + clean;
+            const encoded = target.split("/").map(function (seg) { return encodeURIComponent(seg); }).join("/");
+            try {
+                const r = await fetch("/" + REL + encoded, { method: "MKCOL" });
+                if (r.ok || r.status === 201) load(currentPath, false);
+                else window.alert("Could not create folder (HTTP " + r.status + ")");
+            } catch (e) {
+                window.alert("Could not create folder: " + e.message);
+            }
+        });
+
+        /* Drag & drop: walk dropped entries so folders keep their relative paths. */
+        let dragDepth = 0;
+        function showDrop() {
+            dropHint.textContent = "to " + currentPath;
+            dropOverlay.classList.remove("hidden");
+            dropOverlay.classList.add("flex");
+        }
+        function hideDrop() {
+            dropOverlay.classList.add("hidden");
+            dropOverlay.classList.remove("flex");
+        }
+        function isFilesDrag(e) {
+            return !!(e.dataTransfer && e.dataTransfer.types && Array.prototype.indexOf.call(e.dataTransfer.types, "Files") >= 0);
+        }
+        window.addEventListener("dragenter", function (e) {
+            if (isFilesDrag(e)) { dragDepth++; showDrop(); }
+        });
+        window.addEventListener("dragover", function (e) {
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        });
+        window.addEventListener("dragleave", function (e) {
+            if (isFilesDrag(e)) {
+                dragDepth = Math.max(0, dragDepth - 1);
+                if (dragDepth === 0) hideDrop();
+            }
+        });
+        window.addEventListener("drop", async function (e) {
+            e.preventDefault();
+            dragDepth = 0;
+            hideDrop();
+            enqueueUploads(await collectDroppedFiles(e.dataTransfer));
+        });
+
+        async function collectDroppedFiles(dt) {
+            const out = [];
+            try {
+                const entries = [];
+                const itemsArr = dt && dt.items ? Array.prototype.slice.call(dt.items) : [];
+                for (const dtItem of itemsArr) {
+                    if (dtItem.kind === "file" && dtItem.webkitGetAsEntry) {
+                        const entry = dtItem.webkitGetAsEntry();
+                        if (entry) entries.push(entry);
+                    }
+                }
+                for (const entry of entries) await walkEntry(entry, "", out);
+            } catch (e) {}
+            if (!out.length && dt && dt.files) return filesFromSelection(dt.files);
+            return out;
+        }
+
+        async function walkEntry(entry, prefix, out) {
+            if (entry.isFile) {
+                const f = await new Promise(function (resolve, reject) { entry.file(resolve, reject); });
+                out.push({ file: f, relPath: prefix + f.name, basePath: currentPath });
+            } else if (entry.isDirectory) {
+                const children = await readEntryBatch(entry.createReader());
+                for (const child of children) await walkEntry(child, prefix + entry.name + "/", out);
+            }
+        }
+
+        function readEntryBatch(reader) {
+            return new Promise(function (resolve, reject) {
+                const all = [];
+                function nextBatch() {
+                    reader.readEntries(function (entries) {
+                        if (!entries.length) { resolve(all); return; }
+                        for (const entry of entries) all.push(entry);
+                        nextBatch();
+                    }, reject);
+                }
+                nextBatch();
+            });
+        }
+
         // popstate for back/forward
         window.addEventListener("popstate", function () { load(pathFromLocation(), false); });
 
@@ -495,6 +852,18 @@ function refreshIcon(): string {
 
 function downloadIcon(): string {
     return `<svg class="w-3.5 h-3.5" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 16 18"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 1v11m0 0 4-4m-4 4L4 8m-3 9h14"/></svg>`;
+}
+
+function uploadIcon(): string {
+    return `<svg class="w-3.5 h-3.5" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 20 20"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 13V3m0 0L4.5 8.5M10 3l5.5 5.5M3 17h14"/></svg>`;
+}
+
+function folderUploadIcon(): string {
+    return `<svg class="w-3.5 h-3.5" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 20 20"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 17V5a1 1 0 0 1 1-1h4l2 2h6a1 1 0 0 1 1 1v10M3 17h14M10 14v-5m0 0L7.5 11.5M10 9l2.5 2.5"/></svg>`;
+}
+
+function folderPlusIcon(): string {
+    return `<svg class="w-3.5 h-3.5" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 20 20"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2 5a1 1 0 0 1 1-1h4l2 2h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5zm8 6v4m-2-2h4"/></svg>`;
 }
 
 function cloudIcon(): string {

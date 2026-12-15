@@ -8,11 +8,12 @@ import { ChannelType, Client, ClientOptions, FetchMessagesOptions, Guild, Messag
 import VolumeEx from './file/VolumeEx.js';
 import objectHash from "object-hash";
 import { printAndExit } from './helper/utils.js';
-import BaseProvider from './provider/BaseProvider.js';
+import BaseProvider, { type IByteRange } from './provider/BaseProvider.js';
 import WebdavServer from './webdav/WebdavServer.js';
 import StagingArea from './staging/StagingArea.js';
 import DownloadStaging from './staging/DownloadStaging.js';
 import { StagingOptions } from './staging/types.js';
+import UploadService from './upload/UploadService.js';
 import { Readable, Writable } from 'stream';
 import Log from './Log.js';
 
@@ -20,7 +21,7 @@ export interface DICloudAppOptions extends ClientOptions {
     metaChannelName: string;
     filesChannelName: string;
 
-    shouldEncrypt: boolean;
+    /** If set, files are stored encrypted. If not set, files are stored as-is. */
     encryptPassword?: string;
 
     saveTimeout: number;
@@ -34,6 +35,9 @@ export interface DICloudAppOptions extends ClientOptions {
 
     /** Settings of the local staging area used by uploads. Defaults: see DEFAULT_STAGING_OPTIONS. */
     staging?: Partial<StagingOptions>;
+
+    /** Provider chunk size in bytes. Defaults to the Discord attachment limit; tests pass smaller values. */
+    chunkSize?: number;
 }
 
 /**
@@ -48,7 +52,6 @@ export default class DICloudApp {
     private createChannels: Array<string>;
     private provider: BaseProvider;
 
-    private shouldEncrypt;
     private encryptPassword;
 
 
@@ -76,6 +79,8 @@ export default class DICloudApp {
 
     /** network -> disk -> provider pipeline for uploads. */
     private staging: StagingArea;
+    /** Publishing side of uploads (placeholder/commit/rollback), shared by WebDAV and the HTTP endpoints. */
+    private uploads: UploadService;
     /** Empty placeholder for the symmetric provider -> disk -> network layer. */
     private downloadStaging: DownloadStaging;
 
@@ -101,7 +106,6 @@ export default class DICloudApp {
         this.metaChannelName = options.metaChannelName;
         this.filesChannelId = options.filesChannelName;
 
-        this.shouldEncrypt = options.shouldEncrypt;
         this.encryptPassword = options.encryptPassword ?? "";
 
 
@@ -110,13 +114,14 @@ export default class DICloudApp {
 
 
         this.guildId = guildId;
-        this.provider = new DiscordFileProvider(this);
+        this.provider = new DiscordFileProvider(this, options.chunkSize);
         this.staging = new StagingArea(options.staging, this.provider);
+        this.uploads = new UploadService(this);
         this.downloadStaging = new DownloadStaging();
     }
 
     public shouldEncryptFiles(): boolean {
-        return this.shouldEncrypt;
+        return !!this.encryptPassword;
     }
 
     public getEncryptPassword(): string {
@@ -431,6 +436,10 @@ export default class DICloudApp {
         return this.staging;
     }
 
+    public getUploads(): UploadService {
+        return this.uploads;
+    }
+
     public getDownloadStaging(): DownloadStaging {
         return this.downloadStaging;
     }
@@ -453,8 +462,8 @@ export default class DICloudApp {
         return this.provider.createRawWriteStream(file);
     }
 
-    public createReadStream(file: IFile): Promise<Readable> {
-        return this.downloadStaging.openReadStream(file, this.provider);
+    public createReadStream(file: IFile, range?: IByteRange): Promise<Readable> {
+        return this.downloadStaging.openReadStream(file, this.provider, range);
     }
 
 

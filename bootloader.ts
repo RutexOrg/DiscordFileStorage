@@ -4,7 +4,7 @@ import { Client, GatewayIntentBits } from "discord.js";
 import DICloudApp from "./src/DICloudApp.js";
 import type { StagingOptions } from "./src/staging/types.js";
 import WebdavServer, { ServerOptions } from "./src/webdav/WebdavServer.js";
-import DiscordWebdavFilesystemHandler from "./src/webdav/WebdavFileSystem.js";
+import DiscordWebdavFilesystemHandler, { createWebDavPreconditionsMiddleware } from "./src/webdav/WebdavFileSystem.js";
 import { registerWebPanel } from "./src/web/WebPanel.js";
 import { getEnv, loadTlsOptions } from "./src/helper/utils.js";
 import { reportOrphanedAttachments } from "./src/cleanup/OrphanedAttachments.js";
@@ -27,11 +27,11 @@ export interface IBootParams {
     metaChannelName: string;
     webdavPort: number;
     startWebdavServer: boolean;
-    enableHttps: boolean;
-    enableAuth: boolean;
-    users: string;
-    enableEncrypt: boolean;
-    encryptPassword: string;
+    enableHttps?: boolean;
+    /** If set, basic auth is enabled with these users (`username:password,...`). If not set, there is no auth. */
+    users?: string;
+    /** If set, files are stored encrypted with this password. If not set, files are stored as-is. */
+    encryptPassword?: string;
     saveTimeout: number;
     saveToDisk: boolean;
 
@@ -44,12 +44,20 @@ export interface IBootParams {
     stagingFlushRetryDelayMs?: number;
     uploadIdleTimeoutMs?: number;
     zipConcurrency?: number;
+    /** Provider chunk size in bytes (tests use small values to exercise multi-chunk logic). */
+    chunkSize?: number;
 
     /** WebDAV mount path (without leading slash). Defaults to "dav". */
     webdavPath?: string;
 
+    /**
+     * Plain-HTTP mount path (without leading slash) for rclone/curl reads and PUT uploads.
+     * Defaults to "http" (`http://host:3000/http/`); an empty string disables the dedicated mount
+     * (the panel root still serves the same endpoint).
+     */
+    httpPath?: string;
+
     /** TLS configuration. Values can be a file path or PEM content. */
-    certsDir?: string;
     tlsKey?: string;
     tlsCert?: string;
     tlsChain?: string;
@@ -77,30 +85,24 @@ export const REQUEST_TIMEOUT_MS = 60 * 60 * 1000 * 24; // 24 hours timeout - for
  */
 function bootPrecheck(params: IBootParams): IBootParamsParsed {
 
-    if (params.enableEncrypt) {
-        // TODO: add password check for downloading encrypted files in not encrypted server.
-        if (!params.encryptPassword) {
-            throw new Error("Please set the ENCRYPT_PASSWORD to your encryption password.");
-        }
-
+    // Encryption is on exactly when a password is set.
+    if (params.encryptPassword) {
         if (params.encryptPassword.length < 1 || params.encryptPassword.length > 128) {
-            throw new Error("ENCRYPT_PASSWORD env variable is not in correct format. Please set it to a password between 1 and 128 characters. Current length: " + params.encryptPassword.length);
+            throw new Error("ENCRYPT_PASS env variable is not in correct format. Please set it to a password between 1 and 128 characters. Current length: " + params.encryptPassword.length);
         }
     }
 
+    // Auth is on exactly when users are set.
     // regex: key:value,key:value,...
-    if (params.enableAuth && !(/^(?:\w+:\w+,)*\w+:\w+$/i).test(params.users)) {
+    const users = params.users?.trim() ?? "";
+    if (users && !(/^(?:\w+:\w+,)*\w+:\w+$/i).test(users)) {
         throw new Error("USERS env variable is not in correct format. Please use format username1:password1,username2:password2");
     }
 
-    const usersParsed: IUserRecord[] = params.users.split(",").map((user) => {
+    const usersParsed: IUserRecord[] = users ? users.split(",").map((user) => {
         const [username, password] = user.split(":");
         return { username, password };
-    });
-
-    if (params.enableAuth && usersParsed.length == 0) {
-        throw new Error("USERS env variable is empty. Please set at least one user.");
-    }
+    }) : [];
 
     if (params.saveTimeout < 1) {
         throw new Error("SAVE_TIMEOUT env variable is set to < 1ms. Please set it to at least 1ms.");
@@ -145,7 +147,6 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         filesChannelName: params.filesChannelName,
         metaChannelName: params.metaChannelName,
 
-        shouldEncrypt: params.enableEncrypt,
         encryptPassword: params.encryptPassword,
 
         saveTimeout: params.saveTimeout,
@@ -153,6 +154,7 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 
         discordClient: client,
         staging,
+        chunkSize: params.chunkSize,
     }, params.guildId);
 
     Log.info("Logging in...");
@@ -197,16 +199,9 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
             res.status(ready ? 200 : 503).json({ status: ready ? "ok" : "loading" });
         });
 
-        if (params.enableAuth) {
-            if (params.users.length === 0) {
-                Log.info("Please set the USERS to your users in format username:password,username:password or add at least one user.");
-                Log.info("Adding default user: admin:admin");
-                params.usersParsed.push({ username: "admin", password: "admin" });
-            }
-
-            Log.info("Detected AUTH env variable. Starting webdav server with auth enabled.");
+        if (params.usersParsed.length > 0) {
+            Log.info("USERS is set. Starting webdav server with auth enabled.");
             serverLaunchOptions.users = params.usersParsed;
-            serverLaunchOptions.enableAuth = true;
 
             web.use((req, res, next) => {
                 if (!req.headers.authorization) {
@@ -234,9 +229,13 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 
 
         const relativePath = (params.webdavPath || "dav").replace(/^\/+/, "");
+        // Conditional GET/HEAD evaluation, range unsatisfiability (416) and OPTIONS (RFC 9110 §13/§14
+        // and §9.3.7/§10.2.1) live here: webdav-server enforces none of them. Registered before the WebDAV
+        // handler so it can answer 304/412/416 itself; everything else falls through untouched.
+        web.use("/" + relativePath, createWebDavPreconditionsMiddleware(app));
         web.use(webdav.extensions.express("/" + relativePath, webdavServer));
 
-        registerWebPanel(app, web, relativePath, params.zipConcurrency);
+        registerWebPanel(app, web, relativePath, params.zipConcurrency, params.httpPath ?? "http");
 
         await new Promise<void>((resolve, reject) => {
             let httpServer: HttpServer;
@@ -263,6 +262,8 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
                 httpServer.headersTimeout = REQUEST_TIMEOUT_MS;
             }
         });
+
+        Log.info("Web panel:", (params.enableHttps ? "https" : "http") + "://localhost:" + (app.getHttpPort() ?? params.webdavPort) + "/");
 
         // debug logging for requests and responses
         webdavServer.beforeRequest((arg, next) => {
@@ -299,11 +300,9 @@ export async function envBoot() {
 
     const enableHttps = getEnv("ENABLE_HTTPS", "Please set the ENABLE_HTTPS to true or false to enable https", "boolean", false) as boolean;
 
-    const enableAuth = getEnv("AUTH", "Please set the AUTH to true or false to enable auth", "boolean", false) as boolean;
-    const users = getEnv("USERS", "Please set the USERS to your users in format username:password,username:password", "string", "") as string;
+    const users = getEnv("USERS", "Users in format username:password,username:password; if set, auth is enabled", "string", "") as string;
 
-    const enableEncrypt = getEnv("ENCRYPT", "Please set the ENCRYPT to true or false to enable encryption", "boolean", false) as boolean;
-    const encryptPassword = getEnv("ENCRYPT_PASS", "Please set the ENCRYPT_PASSWORD to your encryption password", "string", "") as string;
+    const encryptPassword = getEnv("ENCRYPT_PASS", "Encryption password; if set, files are stored encrypted", "string", "") as string;
 
     const saveTimeout = getEnv("SAVE_TIMEOUT", "Please set the SAVE_TIMEOUT to your save timeout in ms", "number", 2000) as number;
     const saveToDisk = getEnv("SAVE_TO_DISK", "Please set the SAVE_TO_DISK to true or false to enable saving to disk", "boolean", false) as boolean;
@@ -313,8 +312,9 @@ export async function envBoot() {
     const zipConcurrency = getEnv("ZIP_CONCURRENCY", "Max concurrent streams while building a ZIP", "number", 3) as number;
 
     const webdavPath = getEnv("WEBDAV_PATH", "WebDAV mount path (without leading slash)", "string", "dav") as string;
+    const httpPathSetting = getEnv("HTTP_PATH", "Plain-HTTP (rclone) mount path (without leading slash), none disables the dedicated mount", "string", "http") as string;
+    const httpPath = httpPathSetting.toLowerCase() === "none" ? "" : httpPathSetting;
 
-    const certsDir = getEnv("CERTS_DIR", "Directory with TLS cert files (privkey.pem, cert.pem, chain.pem)", "string", "") as string;
     const tlsKey = getEnv("TLS_KEY", "TLS private key (PEM content or path to file)", "string", "") as string;
     const tlsCert = getEnv("TLS_CERT", "TLS certificate (PEM content or path to file)", "string", "") as string;
     const tlsChain = getEnv("TLS_CHAIN", "TLS CA chain (PEM content or path to file, optional)", "string", "") as string;
@@ -326,9 +326,7 @@ export async function envBoot() {
         metaChannelName,
         webdavPort,
         enableHttps,
-        enableAuth,
         users: users,
-        enableEncrypt,
         encryptPassword,
         saveTimeout,
         saveToDisk,
@@ -337,7 +335,7 @@ export async function envBoot() {
         stagingUseRamFs,
         zipConcurrency,
         webdavPath,
-        certsDir: certsDir || undefined,
+        httpPath,
         tlsKey: tlsKey || undefined,
         tlsCert: tlsCert || undefined,
         tlsChain: tlsChain || undefined,

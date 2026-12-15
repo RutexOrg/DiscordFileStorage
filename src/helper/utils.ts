@@ -49,38 +49,30 @@ export function getEnv(name: string, assertString: string, type: "string" | "num
 
 /**
  * Reads a PEM value that may be either the PEM content itself or a path to a PEM file.
- * Returns undefined when the value is empty/missing or the fallback file does not exist.
+ * Returns undefined when the value is empty/missing.
  * Throws when an explicitly provided value looks like a path but cannot be read.
  */
-export function readPem(value: string | undefined, fallbackPath?: string): Buffer | undefined {
+export function readPem(value: string | undefined): Buffer | undefined {
     const trimmed = value?.trim();
-    if (trimmed) {
-        if (trimmed.includes("-----BEGIN ")) {
-            return Buffer.from(trimmed);
-        }
-
-        const resolved = path.resolve(trimmed);
-        try {
-            const data = fs.readFileSync(resolved);
-            if (data.length > 0) {
-                return data;
-            }
-        } catch {
-            throw new Error("PEM file not found or unreadable: " + resolved);
-        }
+    if (!trimmed) {
         return undefined;
     }
 
-    if (!fallbackPath) {
-        return undefined;
+    if (trimmed.includes("-----BEGIN ")) {
+        return Buffer.from(trimmed);
     }
 
+    const resolved = path.resolve(trimmed);
+    let data: Buffer;
     try {
-        const data = fs.readFileSync(fallbackPath);
-        return data.length > 0 ? data : undefined;
+        data = fs.readFileSync(resolved);
     } catch {
-        return undefined;
+        throw new Error("PEM file not found or unreadable: " + resolved);
     }
+    if (data.length === 0) {
+        throw new Error("PEM file is empty: " + resolved);
+    }
+    return data;
 }
 
 export interface ICertParamsInfo {
@@ -89,18 +81,16 @@ export interface ICertParamsInfo {
     ca?: Buffer;
 }
 
-export function loadTlsOptions(params: { certsDir?: string; tlsKey?: string; tlsCert?: string; tlsChain?: string }): ICertParamsInfo {
-    const certsDir = path.resolve(params.certsDir ?? path.join(process.cwd(), "certs"));
-
-    const key = readPem(params.tlsKey, path.join(certsDir, "privkey.pem"));
-    const cert = readPem(params.tlsCert, path.join(certsDir, "cert.pem"));
-    const chain = readPem(params.tlsChain, path.join(certsDir, "chain.pem"));
+export function loadTlsOptions(params: { tlsKey?: string; tlsCert?: string; tlsChain?: string }): ICertParamsInfo {
+    const key = readPem(params.tlsKey);
+    const cert = readPem(params.tlsCert);
+    const chain = readPem(params.tlsChain);
 
     if (!key) {
-        throw new Error("TLS key not found. Set TLS_KEY or place privkey.pem in the certs directory.");
+        throw new Error("TLS key not found. Set TLS_KEY to a PEM file path or PEM content.");
     }
     if (!cert) {
-        throw new Error("TLS certificate not found. Set TLS_CERT or place cert.pem in the certs directory.");
+        throw new Error("TLS certificate not found. Set TLS_CERT to a PEM file path or PEM content.");
     }
 
     const result: ICertParamsInfo = { key, cert };

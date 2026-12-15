@@ -1,5 +1,5 @@
 import { Readable } from "stream";
-import BaseProvider from "../provider/BaseProvider.js";
+import BaseProvider, { type IByteRange } from "../provider/BaseProvider.js";
 import { IFile } from "../file/IFile.js";
 
 /**
@@ -38,10 +38,10 @@ export default class DownloadStaging {
      * @param provider provider the file is stored in
      * @returns read stream with the (decrypted) file content
      */
-    public async openReadStream(file: IFile, provider: BaseProvider): Promise<Readable> {
+    public async openReadStream(file: IFile, provider: BaseProvider, range?: IByteRange): Promise<Readable> {
         // TODO: route through a "provider -> disk -> network" session and serve the reader from disk.
         // Direct streaming from the provider, as before.
-        return await provider.createReadStream(file);
+        return await provider.createReadStream(file, range);
     }
 
     public async whenSettled(_path: string): Promise<void> {

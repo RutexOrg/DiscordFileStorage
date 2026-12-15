@@ -9,6 +9,8 @@
    - [Encryption](#encryption)
    - [Authorization](#authorization)
 - [Last steps](#last-steps)
+- [Web panel uploads](#web-panel-uploads)
+- [rclone (HTTP endpoint)](#rclone-http-endpoint)
 - [Known issues](#known-issues)
 - [Limitations](#limitations)
 - [Contributing](#contributing)
@@ -66,7 +68,6 @@ Other useful commands (all run with Bun):
 - ``bun clean`` (or ``bun run boot -- --clean``) – load the file index without starting WebDAV/web panel and print file attachments that no file references.
 - ``bun clean:confirm`` (or ``bun run boot -- --clean --confirm-clean``) – same, but also delete the orphaned attachments from Provider.
 - ``bun test`` – run the test suites with Bun's built-in runner.
-- ``bun test:raw`` / ``test:http`` / ``test:staging`` – run a single suite.
 
 ## Cleanup of leftover attachments
 If the server stops in the middle of an upload or while chunks of a deleted file are still being removed, the files channel can keep attachments that no file references anymore. The cleanup boot loads the metadata and scans the files channel for them:
@@ -82,18 +83,7 @@ bun run clean:confirm
 ```
 
 ## TLS
-To enable HTTPS, set ``ENABLE_HTTPS=true``. Certificate loading:
-
-- By default, files are read from ``CERTS_DIR`` (default: ``./certs``): ``privkey.pem``, ``cert.pem``, ``chain.pem``.
-- ``TLS_KEY``, ``TLS_CERT``, ``TLS_CHAIN`` override the corresponding file. Each value can be either a path to a PEM file **or** the PEM content itself.
-- ``TLS_CHAIN`` (CA chain) is optional.
-
-Some examples:
-
-```env
-ENABLE_HTTPS=true
-CERTS_DIR=/etc/dicloud/certs
-```
+To enable HTTPS, set ``ENABLE_HTTPS=true`` and point ``TLS_KEY`` and ``TLS_CERT`` at your certificate files. Each value can be either a path to a PEM file **or** the PEM content itself. ``TLS_CHAIN`` (CA chain) is optional.
 
 ```env
 ENABLE_HTTPS=true
@@ -110,25 +100,86 @@ TLS_CERT="-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"
 
 ## Encryption
 
-Files in discord are not encrypted. Because of this, the server supports encryption via __AES256-GCM__ algorithm. 
-To enable encryption:
-1. Set ``ENCRYPT`` to ``true`` in ``.env`` file.
-2. set ``ENCRYPT_PASS`` to your password. This password will be used to encrypt and decrypt files. \
+Files in Discord are not encrypted by Discord itself, so the server can encrypt them with __AES256-GCM__ before uploading. To enable encryption, set ``ENCRYPT_PASS`` to your password in ``.env``. If it is not set, files are stored as-is. \
 **WARNING**. If you lose this password, you **WILL NOT** be able to decrypt your files.
 
 
 ## Authorization
-You can set authorization for the server. To do this, set ``AUTH`` to ``true`` in ``.env`` file.
-
-Then add your username and password to ``.env`` file. Set ``USERS`` to ``username:password``. You can add multiple users, just separate them with ``,``. For example: ``USERS=username1:password1,username2:password2``. At the moment, only basic authorization is supported. 
-
+You can set authorization for the server by adding your users to ``.env``. Set ``USERS`` to ``username:password``. You can add multiple users, just separate them with ``,``. For example: ``USERS=username1:password1,username2:password2``. If ``USERS`` is not set, there is no authorization. At the moment, only basic authorization is supported.
 
 
 # Last steps
-Once server started, the webdav server will be available on port 3000: 
+Once server started (the web panel URL is printed in the log), on port 3000 by default:
 ```url
-http://localhost:3000/dav
+WebDAV:    http://localhost:3000/dav
+Web panel: http://localhost:3000/
+Rclone http endpoint: http://localhost:3000/http
 ```
+
+
+# Web panel uploads
+Open the web panel in a browser (``http://localhost:3000/``) and navigate to a folder. Files can be uploaded three ways, always into the folder being viewed:
+
+- the **Upload files** button (multiple files), or **Upload folder** to pick a whole folder tree;
+- **drag & drop** files or folders anywhere onto the page;
+- the **New folder** button to create a folder first.
+
+A small panel in the corner tracks every upload with progress and a cancel button, and the listing refreshes itself when an upload finishes. Dropped folders keep their relative paths (parent folders are created as needed).
+
+Uploads stream through the same staging pipeline as WebDAV PUTs (network -> disk -> Discord), so the browser request ends as soon as the bytes are on disk and the listing already shows the final size while Discord catches up. If ``USERS`` is set, the panel upload uses the same basic-auth credentials as everything else.
+
+Under the hood the panel sends a raw-body ``PUT /api/upload?path=/folder/name.bin``. The same PUT works directly on the HTTP endpoint below, e.g. ``curl -T file.bin http://localhost:3000/http/folder/file.bin`` (``201`` for a new file, ``200`` for an overwrite).
+
+# rclone (HTTP endpoint)
+The server exposes a plain-HTTP endpoint that [rclone's ``http`` backend](https://rclone.org/http/) can read, so DICloud can be used as a normal rclone remote for downloads, syncs-to-local and size/listing checks.
+- the dedicated mount, by default ``http://localhost:3000/http/`` (configurable with ``HTTP_PATH``, set it to ``none`` to disable the mount);
+- the panel root itself, ``http://localhost:3000/``, when the client is not a browser. Both serve the same files.
+
+## Connecting rclone
+
+With a config-file remote (``rclone config`` -> New remote -> type ``http`` -> URL ``http://localhost:3000/http/``):
+
+```bash
+rclone lsd   remote:              # list folders
+rclone ls    remote:folder        # list files in a folder
+rclone size  remote:              # total size / file count
+rclone copy  remote:folder ./local  # download a folder
+rclone sync  remote:folder ./local  # mirror a folder locally (deletes local extras)
+rclone cat   remote:folder/file.txt
+```
+
+Without a config file, pass ``--http-url``:
+
+```bash
+rclone lsd  --http-url http://localhost:3000/http/ :http:
+rclone ls   --http-url http://localhost:3000/ :http:folder
+rclone copy --http-url http://localhost:3000/http/ :http:folder ./local
+```
+
+If ``USERS`` is set, embed the credentials in the URL (``http://user:pass@localhost:3000/http/``) or pass them with ``--http-headers``. The configured URL does not need a trailing slash: slash-less directory URLs redirect to their ``/`` form, which is what rclone's probing ``HEAD`` request expects.
+
+## What the endpoint implements
+
+Implemented:
+
+- Directory listings — browsing folders and files.
+- File downloads — whole files and individual parts of files.
+- File information — size, modification time and type.
+
+Not implemented:
+
+- File hashes / checksums.
+- Uploading, deleting or modifying files with rclone through this endpoint (its ``http`` backend is read-only by design; use WebDAV for uploads).
+
+## Read-only: uploading with rclone
+
+rclone's http backend is **read-only by design** (upstream): ``rclone copy ./local remote:`` against this endpoint fails with ``http remotes are read only``, and so do delete/mkdir through it. This endpoint accepts ``PUT`` itself, but that is for browsers and ``curl``:
+
+```bash
+curl -T file.bin http://localhost:3000/http/folder/file.bin   # 201 new, 200 overwrite
+```
+
+To upload *with rclone*, use its ``webdav`` backend against the WebDAV server instead (a second remote, type ``webdav``, URL ``http://localhost:3000/dav``) — uploads then go through the same staging pipeline as the web panel.
 
 # Known issues
 

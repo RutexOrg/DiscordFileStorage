@@ -37,6 +37,8 @@
     "test": "bun test",
     "test:raw": "bun test tests/raw.spec.ts",
     "test:http": "bun test tests/http.spec.ts",
-    "test:staging": "bun test tests/staging.spec.ts"
+    "test:staging": "bun test tests/staging.spec.ts",
+    "test:web": "bun test tests/web.spec.ts",
+    "test:rclone": "bun test tests/rclone.spec.ts"
   }
 }

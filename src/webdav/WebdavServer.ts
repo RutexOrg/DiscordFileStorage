@@ -7,8 +7,8 @@ export interface IUserData {
 }
 
 export interface ServerOptions extends webdav.WebDAVServerOptions {
+    /** If set (non-empty), basic auth is enabled with these users. */
     users?: IUserData[];
-    enableAuth?: boolean;
 };
 
 export default class WebdavServer extends webdav.WebDAVServer {
@@ -32,9 +32,11 @@ export default class WebdavServer extends webdav.WebDAVServer {
 
         options.hostname = options.hostname || "0.0.0.0";
 
+        const authEnabled = !!options.users?.length;
+
         return new WebdavServer({
-            privilegeManager: options.enableAuth ? privManager : undefined,
-            httpAuthentication: options.enableAuth ? new webdav.HTTPBasicAuthentication(userManager, "DICloud Server") : undefined,
+            privilegeManager: authEnabled ? privManager : undefined,
+            httpAuthentication: authEnabled ? new webdav.HTTPBasicAuthentication(userManager, "DICloud Server") : undefined,
             ...options,
         }, app);
     }
