@@ -115,6 +115,49 @@ test("PUT answers 201 as soon as the bytes are on disk; a GET is served from the
     }, {}, { folders: ["/early"] });
 });
 
+test("right after PUT succeeds, a full GET returns every byte from staging while Discord is held back (multiple chunks)", async () => {
+    await withApp(async (t) => {
+        const release = t.discord.holdSends(); // emulated Discord delay: every send blocks until released
+        // Plain file over two Discord chunks, so the staged copy (not just one attachment) must round-trip.
+        const data = makeData(MAX_CHUNK_SIZE + 300 * KiB, 41);
+
+        const response = await put(t.baseUrl, "/early-held/big.bin", data);
+        assert.is(response.status, 201, "PUT succeeds as soon as the bytes are staged on disk");
+        assert.equal(filesChannelMessages(t.discord), [], "nothing reached Discord yet");
+        assert.ok(listFiles(t.stagingDirectory).some((name) => name.endsWith(".part")), "the complete body is waiting in staging");
+        assert.is(contentLength((await head(t.baseUrl, "/early-held/big.bin")).headers), data.length, "WebDAV HEAD already reports the final size");
+
+        // Download immediately, before Discord has the file: both the WebDAV and the HTTP endpoint
+        // must serve the complete staged bytes, and neither may fetch anything from Discord.
+        const downloadsBefore = t.discord.stats().downloads;
+        const webdavDownloaded = await get(t.baseUrl, "/early-held/big.bin");
+        assert.is(webdavDownloaded.status, 200);
+        assert.ok(webdavDownloaded.body.equals(data), "the WebDAV GET before the Discord commit returns every byte");
+
+        const httpHead = await request(t.baseUrl, "HEAD", "/http/early-held/big.bin", {});
+        assert.is(Number(httpHead.headers["content-length"]), data.length, "HTTP HEAD already reports the final size");
+        const httpDownloaded = await request(t.baseUrl, "GET", "/http/early-held/big.bin", {});
+        assert.is(httpDownloaded.status, 200);
+        assert.ok(httpDownloaded.body.equals(data), "the HTTP GET before the Discord commit returns every byte");
+
+        assert.is(t.discord.stats().downloads - downloadsBefore, 0, "the staged downloads fetched nothing from Discord");
+        assert.equal(filesChannelMessages(t.discord), [], "Discord still has nothing: both downloads came from staging");
+
+        // Let the held-back flush through: staging drains and the same bytes are then served from Discord.
+        release();
+        assert.is(await settle(t.app, "/early-held/big.bin"), "committed");
+        await expectStagingEmpty(t.stagingDirectory);
+        assert.is(t.discord.storedBytes("files"), data.length);
+        assert.is(t.app.getFs().getFile("/early-held/big.bin").chunks.length, 2, "stored as two Discord chunks");
+
+        const downloadsBeforeAfter = t.discord.stats().downloads;
+        const after = await get(t.baseUrl, "/early-held/big.bin");
+        assert.is(after.status, 200);
+        assert.ok(after.body.equals(data), "after the commit the provider serves the same bytes");
+        assert.is(t.discord.stats().downloads - downloadsBeforeAfter, 2, "the post-commit GET fetched both chunks from Discord");
+    }, {}, { folders: ["/early-held"] });
+});
+
 test("a GET that arrives while the body is still being received waits for the complete staged copy", async () => {
     await withApp(async (t) => {
         const release = t.discord.holdSends(); // keep the provider flush behind the download
