@@ -6,6 +6,7 @@ import { Readable } from "stream";
 import DICloudApp from "../DICloudApp.js";
 import { createVFile } from "../file/IFile.js";
 import { UploadAbortedError } from "../staging/types.js";
+import { CopyError } from "../copy/CopyService.js";
 import {
     escapeHtml,
     handleHttpUpload,
@@ -23,8 +24,9 @@ import {
  * Registers the small HTTP file browser and the on-demand ZIP download on top of an express app.
  *
  * The ZIP route used to create a read stream for every file in the folder at once, which for a large
- * folder meant hundreds of open descriptors and concurrent Discord downloads. It now opens at most
- * `zipConcurrency` streams at a time.
+ * folder meant hundreds of open descriptors and concurrent Discord downloads. It now keeps a sliding
+ * window of at most `zipConcurrency` streams in flight, refilling a slot the moment archiver has
+ * consumed the file that held it (never waiting for a whole batch).
  */
 export function registerWebPanel(
     app: DICloudApp,
@@ -213,8 +215,9 @@ export function registerWebPanel(
         LogSafe("HTTP_PATH is the same as WEBDAV_PATH (/" + mount + "); the dedicated HTTP mount is disabled, the root endpoint still serves rclone.");
     }
 
-    // ZIP download of a folder (or a single file). Streams are opened in batches so that a folder with
-    // hundreds of files never holds hundreds of open read streams / concurrent provider downloads.
+    // ZIP download of a folder (or a single file). Streams are opened through a sliding window so that a
+    // folder with hundreds of files never holds hundreds of open read streams / concurrent downloads,
+    // while the window stays full: a finished download is replaced immediately.
     // HEAD and rclone requests are passed through: rclone asks for `*.zip` files by name and must get
     // the file itself (with its real size), not an archive of the same-named folder.
     web.get(/.*\.zip$/, async (req, res, next) => {
@@ -287,22 +290,61 @@ export function registerWebPanel(
         }
 
         try {
-            for (let i = 0; i < entries.length; i += concurrency) {
-                const batch = entries.slice(i, i + concurrency);
-                const streams = await Promise.all(batch.map((entry) => app.getProvider().createReadStream(entry.file)));
-                streams.forEach((stream, index) => {
+            // Sliding window instead of batches: keep up to `concurrency` downloads/streams in flight and
+            // open the next one the moment archiver has consumed (emitted the 'entry' for) any single one
+            // of them — never wait for a whole batch of `concurrency` files to finish first.
+            let consumed = 0;
+            let awaited = 0;
+            let zipFailed = false;
+            const entryWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+            const activeStreams = new Set<Readable>();
+            const onClientClose = () => {
+                zipFailed = true;
+                for (const stream of activeStreams) {
+                    stream.destroy();
+                }
+                for (const waiter of entryWaiters.splice(0)) {
+                    waiter.reject(new Error("Client disconnected while building zip"));
+                }
+            };
+            zip.on("entry", () => {
+                consumed++;
+                entryWaiters.shift()?.resolve();
+            });
+            zip.on("error", () => {
+                zipFailed = true;
+                for (const waiter of entryWaiters.splice(0)) {
+                    waiter.reject(new Error("Zip failed"));
+                }
+            });
+            res.once("close", onClientClose);
+            const waitForNextEntry = async (): Promise<void> => {
+                while (consumed <= awaited) {
+                    if (zipFailed) {
+                        throw new Error("Zip failed");
+                    }
+                    await new Promise<void>((resolve, reject) => entryWaiters.push({ resolve, reject }));
+                }
+                awaited++;
+            };
+
+            let nextToOpen = 0;
+            while (nextToOpen < entries.length || consumed < nextToOpen) {
+                while (nextToOpen < entries.length && nextToOpen - consumed < concurrency && !zipFailed) {
+                    const entry = entries[nextToOpen++];
+                    const stream = await app.getProvider().createReadStream(entry.file);
+                    activeStreams.add(stream);
+                    stream.once("close", () => activeStreams.delete(stream));
                     if (zipJob) {
                         stream.on("data", (chunk: Buffer) => { zipJob.doneBytes += chunk.length; });
                     }
-                    zip.append(stream, { name: batch[index].name });
-                });
-                // Wait until archiver has consumed every stream in this batch before opening the next one.
-                for (let j = 0; j < batch.length; j++) {
-                    await new Promise<void>((resolve) => {
-                        zip.once("entry", () => resolve());
-                    });
+                    zip.append(stream, { name: entry.name });
+                }
+                if (consumed < nextToOpen) {
+                    await waitForNextEntry();
                 }
             }
+            res.removeListener("close", onClientClose);
         } catch (err) {
             LogSafe("Failed to build zip:", err);
             zip.abort();
@@ -436,111 +478,22 @@ function movePanelEntry(app: DICloudApp, from: string, to: string, overwrite: bo
 }
 
 /**
- * Opens the source of a panel copy the same way the WebDAV COPY handler does: prefer the sealed staged
- * copy of a file whose upload is still being flushed, otherwise wait for the upload to settle and read
- * from the provider.
+ * Panel copy, delegated to the same CopyService as WebDAV COPY: the source is snapshotted and its chunks
+ * pinned, a staged upload session is started at the destination, and the bytes are pumped in the
+ * background. The answer already arrives once the copy is staged (the destination shows the copied size
+ * and serves the staged bytes), so the panel never waits for the provider.
  */
-async function openPanelReadStream(app: DICloudApp, filePath: string): Promise<Readable> {
-    const fs = app.getFs();
-    const live = app.getStaging().getLive(filePath);
-    if (live) {
-        const complete = live.sealed || (live.declaredSize !== null && (await live.waitUntilSealed()));
-        if (complete && !live.isTerminal && live.hasLocalCopy && live.finalSize !== null && app.getStaging().getLive(filePath) === live) {
-            try {
-                return await live.createCompleteReadStream!();
-            } catch {
-                // The staged copy vanished under us: fall through to the provider read below.
-            }
-        }
-    }
-
-    await app.getStaging().whenSettled(filePath);
-    if (!fs.pathExists(filePath) || !fs.statSync(filePath).isFile()) {
-        throw new Error("Source file is gone: " + filePath);
-    }
-    const file = fs.getFile(filePath);
-    if (file.size === 0 || file.chunks.length === 0) {
-        return Readable.from([]);
-    }
-    return app.createReadStream(file);
-}
-
-async function copyPanelFile(app: DICloudApp, from: string, to: string): Promise<boolean> {
-    const fs = app.getFs();
-    const source = fs.getFile(from);
-    // The copy keeps the source's encryption mode and gets its own IV/salt, like a WebDAV COPY.
-    const newFile = createVFile(path.posix.basename(to), 0, source.encrypted);
-
-    let readStream: Readable;
-    let writeStream;
-    try {
-        fs.mkdirSync(path.posix.dirname(to), { recursive: true });
-        readStream = await openPanelReadStream(app, from);
-        writeStream = await app.getProvider().createWriteStream(newFile);
-    } catch (err) {
-        LogSafe("Panel copy failed:", from, "->", to, err);
-        app.getUploads().queueChunksForDeletion(newFile.chunks);
-        return false;
-    }
-
-    return new Promise<boolean>((resolve) => {
-        let settled = false;
-        const fail = () => {
-            if (settled) return;
-            settled = true;
-            app.getUploads().queueChunksForDeletion(newFile.chunks);
-            readStream.destroy();
-            writeStream.destroy();
-            resolve(false);
-        };
-        readStream.on("error", fail);
-        writeStream.on("error", fail);
-        writeStream.on("finish", () => {
-            if (settled) return;
-            settled = true;
-            fs.setFile(to, newFile);
-            app.markForUpload();
-            resolve(true);
-        });
-        readStream.pipe(writeStream);
-    });
-}
-
 async function copyPanelEntry(app: DICloudApp, from: string, to: string, overwrite: boolean): Promise<boolean> {
-    const fs = app.getFs();
-    const overwritten = checkPanelMoveCopy(app, from, to, overwrite);
-    if (overwritten) {
-        deletePanelEntry(app, to);
-    }
-
-    const copyDirectory = async (srcDir: string, dstDir: string): Promise<boolean> => {
-        fs.mkdirSync(dstDir, { recursive: true });
-        for (const entry of fs.getFilesAndFolders(srcDir)) {
-            const childSrc = (srcDir === "/" ? "" : srcDir) + "/" + entry.name;
-            const childDst = (dstDir === "/" ? "" : dstDir) + "/" + entry.name;
-            const ok = entry.file ? await copyPanelFile(app, childSrc, childDst) : await copyDirectory(childSrc, childDst);
-            if (!ok) {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    let ok: boolean;
     try {
-        ok = fs.statSync(from).isFile() ? await copyPanelFile(app, from, to) : await copyDirectory(from, to);
+        const started = await app.getCopies().startCopy({ from, to, overwrite });
+        return started.overwritten;
     } catch (err) {
-        LogSafe("Panel copy failed:", from, "->", to, err);
-        ok = false;
-    }
-    if (!ok) {
-        // Do not leave a half-copied tree behind.
-        if (fs.existsSync(to)) {
-            deletePanelEntry(app, to);
+        if (err instanceof CopyError) {
+            throw new PanelOperationError(err.status, err.message);
         }
+        LogSafe("Panel copy failed:", from, "->", to, err);
         throw new PanelOperationError(500, "Copy failed: " + from + " -> " + to);
     }
-    return overwritten;
 }
 
 function LogSafe(...args: unknown[]): void {

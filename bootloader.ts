@@ -3,6 +3,7 @@ import path from "node:path";
 import { Client, GatewayIntentBits } from "discord.js";
 import DICloudApp from "./src/DICloudApp.js";
 import type { StagingOptions } from "./src/staging/types.js";
+import type { SnapshotOptions } from "./src/backup/SnapshotStore.js";
 import WebdavServer, { ServerOptions } from "./src/webdav/WebdavServer.js";
 import DiscordWebdavFilesystemHandler, { createWebDavPreconditionsMiddleware } from "./src/webdav/WebdavFileSystem.js";
 import { registerWebPanel } from "./src/web/WebPanel.js";
@@ -44,6 +45,10 @@ export interface IBootParams {
     stagingFlushRetryDelayMs?: number;
     uploadIdleTimeoutMs?: number;
     zipConcurrency?: number;
+    /** Boot/shutdown filesystem-image backups on the real filesystem. Defaults: enabled, automatic folder. */
+    snapshotEnabled?: boolean;
+    snapshotDirectory?: string;
+    snapshotKeep?: number;
     /** Provider chunk size in bytes (tests use small values to exercise multi-chunk logic). */
     chunkSize?: number;
 
@@ -108,6 +113,10 @@ function bootPrecheck(params: IBootParams): IBootParamsParsed {
         throw new Error("SAVE_TIMEOUT env variable is set to < 1ms. Please set it to at least 1ms.");
     }
 
+    if (params.snapshotKeep !== undefined && params.snapshotKeep < 1) {
+        throw new Error("SNAPSHOT_KEEP env variable is set to < 1. Please set it to at least 1.");
+    }
+
     if (params.metaChannelName.toLowerCase() === params.filesChannelName.toLowerCase()) {
         throw new Error("META_CHANNEL and FILES_CHANNEL env variables are set to the same value. Please set them to different values.");
     }
@@ -140,6 +149,14 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         }).filter(([, value]) => value !== undefined),
     ) as Partial<StagingOptions>;
 
+    const snapshots = Object.fromEntries(
+        Object.entries({
+            enabled: params.snapshotEnabled,
+            directory: params.snapshotDirectory,
+            keep: params.snapshotKeep,
+        }).filter(([, value]) => value !== undefined),
+    ) as Partial<SnapshotOptions>;
+
     const app = new DICloudApp({
         intents: [
             GatewayIntentBits.MessageContent,
@@ -154,6 +171,7 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 
         discordClient: client,
         staging,
+        snapshots,
         chunkSize: params.chunkSize,
     }, params.guildId);
 
@@ -309,7 +327,11 @@ export async function envBoot() {
 
     const stagingEnabled = getEnv("STAGING_ENABLED", "Enable the local upload staging area", "boolean", true) as boolean;
     const stagingDirectory = getEnv("STAGING_DIRECTORY", "Folder for staged upload files", "string", path.join(os.tmpdir(), "dicloud", "staging")) as string;
-    const zipConcurrency = getEnv("ZIP_CONCURRENCY", "Max concurrent streams while building a ZIP", "number", 3) as number;
+    const zipConcurrency = getEnv("ZIP_CONCURRENCY", "Max concurrent streams while building a ZIP", "number", 5) as number;
+
+    const snapshotEnabled = getEnv("SNAPSHOT_ENABLED", "Back up the filesystem image on boot and shutdown", "boolean", true) as boolean;
+    const snapshotDirectory = getEnv("SNAPSHOT_DIRECTORY", "Folder for filesystem image backups; empty picks a persistent folder automatically", "string", "") as string;
+    const snapshotKeep = getEnv("SNAPSHOT_KEEP", "How many filesystem image backups to keep", "number", 25) as number;
 
     const webdavPath = getEnv("WEBDAV_PATH", "WebDAV mount path (without leading slash)", "string", "dav") as string;
     const httpPathSetting = getEnv("HTTP_PATH", "Plain-HTTP (rclone) mount path (without leading slash), none disables the dedicated mount", "string", "http") as string;
@@ -334,6 +356,9 @@ export async function envBoot() {
         stagingEnabled,
         stagingUseRamFs,
         zipConcurrency,
+        snapshotEnabled,
+        snapshotDirectory: snapshotDirectory || undefined,
+        snapshotKeep,
         webdavPath,
         httpPath,
         tlsKey: tlsKey || undefined,
@@ -350,7 +375,29 @@ export async function envBoot() {
         process.exit(0);
     }
 
+    // Graceful stop on SIGINT/SIGTERM (Ctrl+C, `docker stop`, systemd): without a handler the process
+    // would die on the spot, losing the debounced metadata save and the shutdown filesystem backup.
+    // `app.shutdown()` persists the metadata, flushes sealed uploads and writes the shutdown backup.
+    installShutdownSignalHandlers(app);
+
     return app;
+}
+
+/** Runs the app's graceful shutdown on SIGINT/SIGTERM, exactly once, then exits. */
+export function installShutdownSignalHandlers(app: DICloudApp): void {
+    let shuttingDown = false;
+    const onSignal = (signal: string) => {
+        if (shuttingDown) {
+            return;
+        }
+        shuttingDown = true;
+        Log.info("Received " + signal + ", shutting down gracefully...");
+        app.shutdown()
+            .catch((err) => Log.error("Graceful shutdown failed", err))
+            .finally(() => process.exit(0));
+    };
+    process.once("SIGINT", () => onSignal("SIGINT"));
+    process.once("SIGTERM", () => onSignal("SIGTERM"));
 }
 
 

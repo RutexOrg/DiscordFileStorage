@@ -13,6 +13,7 @@ import DICloudApp from "../DICloudApp.js";
 import VolumeEx from "../file/VolumeEx.js";
 import Log from "../Log.js";
 import { UploadAbortedError } from "../staging/types.js";
+import { CopyError } from "../copy/CopyService.js";
 import { UploadTargetDirectoryError } from "../upload/UploadService.js";
 import { parseRangeHeader, sendHttpFile } from "../web/HttpEndpoint.js";
 
@@ -81,41 +82,6 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     /* ----------------------------------------------------------------------------------------- */
     /* Upload pipeline (network -> disk -> provider)                                             */
     /* ----------------------------------------------------------------------------------------- */
-
-    /**
-     * Opens a read stream for a source path, preferring the staged copy of an upload that is still being
-     * flushed (so a server-side copy does not wait for Discord). Falls back to the provider once the upload
-     * has settled, exactly like a normal download.
-     */
-    private async openSourceReadStream(filePath: string): Promise<Readable> {
-        const live = this.client.getStaging().getLive(filePath);
-        if (live) {
-            const complete = live.sealed || (live.declaredSize !== null && await live.waitUntilSealed());
-            if (complete && !live.isTerminal && live.hasLocalCopy && live.finalSize !== null && this.client.getStaging().getLive(filePath) === live) {
-                try {
-                    return await live.createCompleteReadStream!();
-                } catch (err) {
-                    Log.info(".copy", "Staged copy is gone, falling back to the provider: " + filePath, err ?? "");
-                }
-            }
-        }
-
-        await this.client.getStaging().whenSettled(filePath);
-        await this.client.getDownloadStaging().whenSettled(filePath);
-
-        if (!this.fs.pathExists(filePath)) {
-            throw new Error("Source file is gone: " + filePath);
-        }
-        const stat = this.fs.statSync(filePath);
-        if (!stat.isFile()) {
-            throw new Error("Source is not a file: " + filePath);
-        }
-        const file = this.fs.getFile(filePath);
-        if (file.size === 0 || file.chunks.length === 0) {
-            return Readable.from([]);
-        }
-        return await this.client.createReadStream(file);
-    }
 
     private queueChunksForDeletion(chunks: IChunkInfo[]) {
         this.client.getUploads().queueChunksForDeletion(chunks);
@@ -454,176 +420,46 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         return callback();
     }
 
-    /**
-     * Copies a file from pathFrom to pathTo. Automatically marks the client as dirty and updates the file system.
-     * Resolves to false when the copy could not be started or failed, in which case the partial target is removed.
-     * @param pathFrom
-     * @param pathTo
-     * @returns
-     */
-    private copyFile(pathFrom: v2.Path, pathTo: v2.Path): Promise<boolean> {
-        return new Promise(async (resolve) => {
-            const from = pathFrom.toString();
-            const to = pathTo.toString();
-            // Filled in once the source file is known, so an encrypted copy gets its own IV/salt.
-            let newFile: IFile | undefined;
-
-            const fail = (reason: string, err?: unknown) => {
-                Log.info(".copy", reason + ": " + to, err ?? "");
-                if (newFile) {
-                    this.queueChunksForDeletion(newFile.chunks);
-                }
-                if (this.fs.pathExists(to) && this.fs.getFile(to).chunks.length === 0) {
-                    this.fs.rmSync(to, { force: true });
-                }
-                resolve(false);
-            };
-
-            try {
-                if (!this.fs.existsSync(from) || from == to) {
-                    return resolve(false);
-                }
-
-                this.fs.mkdirSync(path.parse(to).dir, { recursive: true });
-
-                // Source may still be uploading: read it the same way a download does, from the staged copy
-                // once the client body is complete, instead of waiting for the provider flush to finish.
-                const encrypted = this.fs.pathExists(from) ? this.fs.getFile(from).encrypted : this.client.shouldEncryptFiles();
-                newFile = createVFile(pathTo.fileName(), 0, encrypted);
-
-                const readStream = await this.openSourceReadStream(from);
-                const writeStream = await this.client.getProvider().createWriteStream(newFile);
-
-                writeStream.on("error", (err) => {
-                    fail("Stream error", err);
-                });
-
-                readStream.on("error", (err) => {
-                    fail("Stream error (read)", err);
-                    writeStream.destroy();
-                });
-
-                writeStream.on("finish", () => {
-                    Log.info(".copy", "Stream finished: " + to);
-                    this.fs.setFile(to, newFile!);
-
-                    this.locks.set(to, new LocalLockManager());
-                    const oldProps = this.properties.get(from);
-                    if (oldProps) {
-                        this.properties.set(to, oldProps);
-                    }
-
-
-                    this.client.markForUpload();
-
-                    return resolve(true);
-                });
-
-                readStream.pipe(writeStream);
-            } catch (err) {
-                fail("Failed to copy", err);
-            }
-        });
-    }
-
-    // serverside copy
+    // Server-side copy: delegated to CopyService, which snapshots the source, pins its chunks, starts a
+    // staged upload session at the destination and pumps the bytes in the background. This request is
+    // answered as soon as the copy is staged (the destination already shows the copied size and serves
+    // the staged bytes), not when the provider has the copy — the same contract as a staged PUT.
     async _copy(pathFrom: v2.Path, pathTo: v2.Path, ctx: v2.CopyInfo, callback: v2.ReturnCallback<boolean>): Promise<void> {
         const from = pathFrom.toString();
         const to = pathTo.toString();
         Log.info(".copy", from + " | " + to);
 
-        const sourceExists = this.fs.existsSync(from);
-        // Captured before anything is deleted: the library maps this boolean to 204 (the destination
-        // existed and was overwritten) vs 201 (a new destination was created), per RFC 4918 §10.5.1.
-        const overwritten = this.fs.existsSync(to);
-
-        if (from === to) {
-            return callback(Errors.Forbidden);
-        }
-        if (!sourceExists || (overwritten && !ctx.overwrite)) {
-            return callback(Errors.Forbidden);
-        }
         if (this.lockBlock(to, ctx)) {
             return callback(Errors.Locked);
         }
 
-        if (overwritten) {
-            // Overwrite: T — the destination (file or whole tree) is deleted first, its chunks queued
-            // for deletion. Uploads of the destination (or below it) are superseded so they cannot
-            // resurrect it afterwards.
-            const replaced = this.fs.statSync(to).isFile() ? [to] : this.fs.getPathsRecursive(to);
-            for (const replacedPath of replaced) {
-                this.queueChunksForDeletion(this.fs.getFile(replacedPath).chunks);
+        // COPY Depth (RFC 4918 \u00a710.5.1): 0 copies only the collection itself, 1 also its immediate
+        // members (files copied, sub-collections created empty), anything else \u2014 including the default
+        // when no Depth header is sent \u2014 copies recursively. webdav-server never forwards the Depth
+        // header into CopyInfo (it always arrives as -1), so read the raw header here.
+        const rawDepth = (ctx.context as unknown as { request?: IncomingMessage }).request?.headers.depth;
+        const depthHeader = rawDepth === undefined ? undefined : String(rawDepth).trim().toLowerCase();
+        const depth = depthHeader === "0" ? 0 : depthHeader === "1" ? 1 : depthHeader === undefined ? (ctx.depth ?? -1) : -1;
+
+        try {
+            const started = await this.client.getCopies().startCopy({ from, to, overwrite: ctx.overwrite, depth });
+            // Dead properties follow the copy root, as they did when the copy finished synchronously.
+            const oldProps = this.properties.get(from);
+            if (oldProps) {
+                this.properties.set(to, oldProps);
             }
-            this.fs.rmSync(to, { recursive: true });
-            this.client.getStaging().abortTree(to, new UploadAbortedError("Replaced by a copy to " + to, "superseded"));
-            this.client.markForUpload();
+            this.locks.set(to, new LocalLockManager());
+            Log.info(".copy", "Staged: " + from + " -> " + to + " (" + started.sessions.length + " file(s))");
+            // The boolean is the library's "destination existed and was overwritten" flag (204 vs 201).
+            return callback(undefined, started.overwritten);
+        } catch (err) {
+            if (err instanceof CopyError) {
+                Log.info(".copy", err.message);
+                return callback(Errors.Forbidden);
+            }
+            Log.error(".copy", "Failed to start copy " + from + " -> " + to, err);
+            return callback(Errors.InvalidOperation);
         }
-
-        const sourceStat = this.fs.statSync(from);
-
-        if (sourceStat.isDirectory()) {
-            // COPY Depth (RFC 4918 §10.5.1): 0 copies only the collection itself, 1 also its immediate
-            // members (files copied, sub-collections created empty), anything else — including the
-            // default when no Depth header is sent — copies recursively, creating empty sub-collections
-            // along the way.
-            // webdav-server never forwards the Depth header into CopyInfo (it always arrives as -1),
-            // so read the raw header here; an absent header means the COPY default (infinity).
-            const rawDepth = (ctx.context as unknown as { request?: IncomingMessage }).request?.headers.depth;
-            const depthHeader = rawDepth === undefined ? undefined : String(rawDepth).trim().toLowerCase();
-            const depth = depthHeader === "0" ? 0 : depthHeader === "1" ? 1 : depthHeader === undefined ? (ctx.depth ?? -1) : -1;
-            const childEntries = (dirPath: string) =>
-                this.fs.readdirSync(dirPath, { withFileTypes: true }) as unknown as Array<{ name: string | Buffer; isDirectory(): boolean }>;
-            const joinChild = (dirPath: string, name: string | Buffer) => (dirPath === "/" ? "" : dirPath) + "/" + String(name);
-
-            const copyTree = async (srcDir: string, dstDir: string): Promise<boolean> => {
-                this.fs.mkdirSync(dstDir, { recursive: true });
-                for (const entry of childEntries(srcDir)) {
-                    const childSrc = joinChild(srcDir, entry.name);
-                    const childDst = joinChild(dstDir, entry.name);
-                    if (entry.isDirectory()) {
-                        if (!await copyTree(childSrc, childDst)) {
-                            return false;
-                        }
-                    } else if (!await this.copyFile(new v2.Path(childSrc), new v2.Path(childDst))) {
-                        return false;
-                    }
-                }
-                return true;
-            };
-
-            let ok: boolean;
-            if (depth === 0) {
-                this.fs.mkdirSync(to, { recursive: true });
-                ok = true;
-            } else if (depth === 1) {
-                this.fs.mkdirSync(to, { recursive: true });
-                ok = true;
-                for (const entry of childEntries(from)) {
-                    const childSrc = joinChild(from, entry.name);
-                    const childDst = joinChild(to, entry.name);
-                    if (entry.isDirectory()) {
-                        this.fs.mkdirSync(childDst, { recursive: true });
-                    } else if (!await this.copyFile(new v2.Path(childSrc), new v2.Path(childDst))) {
-                        ok = false;
-                        break;
-                    }
-                }
-            } else {
-                ok = await copyTree(from, to);
-            }
-            if (!ok) {
-                return callback(Errors.InvalidOperation);
-            }
-        }
-
-        if (sourceStat.isFile()) {
-            if (!await this.copyFile(pathFrom, pathTo)) {
-                return callback(Errors.InvalidOperation);
-            }
-        }
-
-        return callback(undefined, overwritten);
     }
 
     async _move(pathFrom: v2.Path, pathTo: v2.Path, ctx: v2.MoveInfo, callback: v2.ReturnCallback<boolean>): Promise<void> {

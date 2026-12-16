@@ -7,9 +7,15 @@ services:
       - "3000:3000"
     environment:
       - NODE_ENV=production
+      - SNAPSHOT_DIRECTORY=/app/dicloud-data/snapshots
+    volumes:
+      - dicloud-data:/app/dicloud-data
     restart: unless-stopped
     networks:
       - dicloud-network
+
+volumes:
+  dicloud-data:
 
 networks:
   dicloud-network:

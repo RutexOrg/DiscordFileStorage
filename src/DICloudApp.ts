@@ -14,6 +14,8 @@ import StagingArea from './staging/StagingArea.js';
 import DownloadStaging from './staging/DownloadStaging.js';
 import { StagingOptions } from './staging/types.js';
 import UploadService from './upload/UploadService.js';
+import CopyService from './copy/CopyService.js';
+import SnapshotStore, { SnapshotOptions } from './backup/SnapshotStore.js';
 import { Readable, Writable } from 'stream';
 import Log from './Log.js';
 
@@ -38,6 +40,9 @@ export interface DICloudAppOptions extends ClientOptions {
 
     /** Provider chunk size in bytes. Defaults to the Discord attachment limit; tests pass smaller values. */
     chunkSize?: number;
+
+    /** Settings of the boot/shutdown filesystem-image backups. Defaults: enabled, automatic folder, keep 10. */
+    snapshots?: Partial<SnapshotOptions>;
 }
 
 /**
@@ -83,6 +88,10 @@ export default class DICloudApp {
     private uploads: UploadService;
     /** Empty placeholder for the symmetric provider -> disk -> network layer. */
     private downloadStaging: DownloadStaging;
+    /** Server-side copy on top of the staging pipeline (see CopyService). */
+    private copies: CopyService;
+    /** Boot/shutdown backups of the filesystem image on the real filesystem. */
+    private snapshots: SnapshotStore;
 
     /** How long `shutdown()` waits for uploads whose client is done but whose provider flush is still running. */
     private readonly shutdownGraceMs = 10_000;
@@ -118,6 +127,8 @@ export default class DICloudApp {
         this.staging = new StagingArea(options.staging, this.provider);
         this.uploads = new UploadService(this);
         this.downloadStaging = new DownloadStaging();
+        this.copies = new CopyService(this);
+        this.snapshots = new SnapshotStore(options.snapshots);
     }
 
     public shouldEncryptFiles(): boolean {
@@ -159,7 +170,9 @@ export default class DICloudApp {
         await this.waitForReady();
         Log.info("Client authenticated...")
         await this.preload();
+        await this.snapshots.init();
         await this.loadFiles();
+        this.backupFilesystemImage("boot");
         Log.info("DICloud initialized, files loaded: ", Object.keys(this.fs.toJSON()).length);
 
         await this.staging.init();
@@ -177,7 +190,9 @@ export default class DICloudApp {
         await this.waitForReady();
         Log.info("Client authenticated...")
         await this.preload(false);
+        await this.snapshots.init();
         await this.loadFiles(false);
+        this.backupFilesystemImage("boot");
         Log.info("DICloud initialized for cleanup, files loaded: ", Object.keys(this.fs.toJSON()).length);
     }
 
@@ -444,6 +459,26 @@ export default class DICloudApp {
         return this.downloadStaging;
     }
 
+    public getCopies(): CopyService {
+        return this.copies;
+    }
+
+    public getSnapshots(): SnapshotStore {
+        return this.snapshots;
+    }
+
+    /** Best-effort backup of the current filesystem image; never throws and never blocks boot/shutdown. */
+    private backupFilesystemImage(label: "boot" | "shutdown"): void {
+        if (!this.fs) {
+            return;
+        }
+        try {
+            this.snapshots.backup(label, JSON.stringify(this.fs.toJSON()));
+        } catch (err) {
+            Log.error("Filesystem image backup (" + label + ") failed", err);
+        }
+    }
+
     public setHttpServer(server: http.Server) {
         this.httpServer = server;
     }
@@ -496,6 +531,7 @@ export default class DICloudApp {
         clearInterval(this.debounceTimeout);
         this.debounceTimeout = undefined;
 
+        await this.copies.stop();
         await this.staging.stop(this.shutdownGraceMs);
         await this.downloadStaging.stop();
         if (this.cleanupMode) {
@@ -508,6 +544,9 @@ export default class DICloudApp {
                 Log.error("Metadata was not saved to Discord during shutdown", err);
             }
         }
+        // A backup of the final filesystem image, whatever the Discord save above did: this is the copy
+        // that survives on the real filesystem even when the metadata message could not be updated.
+        this.backupFilesystemImage("shutdown");
         await this.discordClient.destroy();
         if (DICloudApp.instance === this) {
             DICloudApp.instance = undefined;

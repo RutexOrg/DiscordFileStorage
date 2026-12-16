@@ -731,6 +731,10 @@ test("spec: COPY and MOVE semantics (Overwrite F -> 412, T replaces, missing -> 
         assert.ok(fsx.existsSync("/c/copy0") && !fsx.existsSync("/c/copy0/a.txt"), "Depth:0 creates only the empty collection");
 
         assert.is((await copyDepth("/c/copy1", "1")).status, 201);
+        // The copy is staged and finishes in the background (like an upload): the size is the destination's
+        // right away (live session), and the committed entry carries it once the flush lands.
+        assert.is(t.app.getStaging().getLive("/c/copy1/a.txt")?.visibleSize ?? fsx.getFile("/c/copy1/a.txt").size, 6, "Depth:1 copies immediate files");
+        assert.is(await settle(t.app, "/c/copy1/a.txt"), "committed");
         assert.is(fsx.getFile("/c/copy1/a.txt").size, 6, "Depth:1 copies immediate files");
         assert.ok(fsx.existsSync("/c/copy1/sub") && !fsx.existsSync("/c/copy1/sub/b.txt"), "Depth:1 creates sub-collections empty");
         assert.ok(fsx.existsSync("/c/copy1/emptysub"), "Depth:1 creates empty sub-collections");

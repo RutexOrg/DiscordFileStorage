@@ -45,6 +45,11 @@ export interface IStartUploadArgs {
      * mode, where the placeholder was created by `_create` before the upload started).
      */
     entryCreatedHint?: boolean;
+    /**
+     * Encryption mode of the stored file, overriding the host default. Server-side copies pass the
+     * <em>source</em> file's mode so a copy keeps how its source is stored (with its own IV/salt).
+     */
+    encrypted?: boolean;
     /** Translates an upload error into the error the transport layer should surface. */
     mapError?: (error: Error) => Error;
 }
@@ -109,12 +114,13 @@ export default class UploadService {
             // entry it created, so the entry is checked again right after.
             await staging.supersede(filePath);
 
+            const encrypted = args.encrypted ?? this.host.shouldEncryptFiles();
             let entryCreatedByUpload = args.entryCreatedHint ?? false;
             if (!fs.pathExists(filePath)) {
                 // Plain-HTTP clients (the panel, curl) do not MKCOL their way down first: create the
                 // parent collections so a PUT to a nested path works in one request.
                 fs.mkdirSync(path.posix.dirname(filePath), { recursive: true });
-                fs.setFile(filePath, createVFile(path.posix.basename(filePath), 0, this.host.shouldEncryptFiles()));
+                fs.setFile(filePath, createVFile(path.posix.basename(filePath), 0, encrypted));
                 entryCreatedByUpload = true;
                 created = true;
                 this.host.markForUpload();
@@ -124,7 +130,7 @@ export default class UploadService {
             const startArgs = {
                 targetPath: filePath,
                 declaredSize,
-                file: createVFile(path.posix.basename(filePath), 0, this.host.shouldEncryptFiles()),
+                file: createVFile(path.posix.basename(filePath), 0, encrypted),
                 mapError,
                 hooks: {
                     onCommit: (s: IUploadSession) => this.commitUpload(s, previous),

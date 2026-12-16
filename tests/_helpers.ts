@@ -436,6 +436,7 @@ export interface TestApp {
     discord: FakeDiscord;
     baseUrl: string;
     stagingDirectory: string;
+    snapshotDirectory: string;
 }
 
 export const DEFAULT_BOOT_PARAMS: Omit<IBootParams, "discordClient" | "stagingDirectory"> = {
@@ -448,6 +449,9 @@ export const DEFAULT_BOOT_PARAMS: Omit<IBootParams, "discordClient" | "stagingDi
     enableHttps: false,
     saveTimeout: 30,
     saveToDisk: false,
+    // Boot/shutdown backups are opt-in per test (with its own folder below); they stay off by default
+    // so the other suites keep writing to exactly the folders they assert on.
+    snapshotEnabled: false,
     // Tests stage in their own temp folder; the default disk fallback must not replace it on hosts whose
     // temp directory lives on tmpfs.
     stagingFallbackDirectories: [],
@@ -461,12 +465,14 @@ export async function startTestApp(
 ): Promise<TestApp> {
     const handle = createFakeDiscordClient(discordOptions);
     const stagingDirectory = tempDir("dicloud-app-test-");
+    const snapshotDirectory = overrides.snapshotDirectory ?? tempDir("dicloud-snapshot-test-");
     const app = await bootWithClient(handle.client, {
         ...DEFAULT_BOOT_PARAMS,
         ...overrides,
         stagingEnabled: stagingOverrides.enabled ?? overrides.stagingEnabled,
         stagingDirectory: stagingOverrides.directory ?? stagingDirectory,
         stagingFallbackDirectories: stagingOverrides.fallbackDirectories ?? overrides.stagingFallbackDirectories ?? [],
+        snapshotDirectory,
         // Short retry delays: the tests should not wait seconds for what production tolerates.
         stagingFlushRetryDelayMs: stagingOverrides.flushRetryDelayMs ?? 20,
         uploadIdleTimeoutMs: stagingOverrides.idleTimeoutMs,
@@ -474,7 +480,7 @@ export async function startTestApp(
     if (!app.getHttpPort()) {
         throw new Error("Test server did not start listening");
     }
-    return { app, discord: handle.discord, baseUrl: "http://127.0.0.1:" + app.getHttpPort(), stagingDirectory };
+    return { app, discord: handle.discord, baseUrl: "http://127.0.0.1:" + app.getHttpPort(), stagingDirectory, snapshotDirectory };
 }
 
 /**
@@ -513,6 +519,7 @@ export async function withApp<T>(
         // Also stops the fake's attachment server, otherwise the test process would never exit.
         await handle.discord.stop();
         fs.rmSync(handle.stagingDirectory, { recursive: true, force: true });
+        fs.rmSync(handle.snapshotDirectory, { recursive: true, force: true });
     }
 }
 
