@@ -410,8 +410,17 @@ export class FakeDiscord {
         }
         await sleep(typeof this.sendDelayMs === "function" ? this.sendDelayMs(this.getChannel(channelId).name, options.files?.[0]?.name ?? "") : this.sendDelayMs ?? this.latencyMs);
 
+        // Like the real API, attachments are only replaced when the edit sends new ones;
+        // a content-only edit (e.g. an index-lock heartbeat) leaves them untouched.
+        if (options.files === undefined) {
+            if (options.content !== undefined) {
+                message.content = options.content;
+            }
+            message.editedTimestamp = Date.now();
+            return message;
+        }
         message.attachments = [];
-        for (const file of options.files ?? []) {
+        for (const file of options.files) {
             const data = this.resolveAttachmentData(file.attachment);
             const name = file.name ?? "unknown";
             const attachmentId = this.nextId();

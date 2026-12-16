@@ -74,6 +74,15 @@ export interface IBootParams {
     clean?: boolean;
     /** With `clean`, actually delete the orphaned attachments instead of only printing them (`--confirm-clean`). */
     cleanConfirm?: boolean;
+    /**
+     * Load the filesystem index read-only (`--allow-read-index`): the way a second process may look
+     * at an index another process owns. No servers start in this mode.
+     */
+    allowReadIndex?: boolean;
+    /** Settle pause between claiming the Discord index lock and verifying it stuck, in ms. Tests pass 0. */
+    indexLockSettleMs?: number;
+    /** Set false to skip the index lease entirely. */
+    indexLockEnabled?: boolean;
 }
 
 export interface IBootParamsParsed extends IBootParams {
@@ -173,6 +182,9 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         staging,
         snapshots,
         chunkSize: params.chunkSize,
+        allowReadIndex: params.allowReadIndex,
+        indexLockSettleMs: params.indexLockSettleMs,
+        indexLockEnabled: params.indexLockEnabled,
     }, params.guildId);
 
     Log.info("Logging in...");
@@ -182,7 +194,11 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         Log.info("Clean mode: WebDAV, the web panel and uploads will not start.");
         try {
             await app.initCleanup();
-            await reportOrphanedAttachments(app, { remove: params.cleanConfirm });
+            const remove = params.cleanConfirm && !app.isIndexReadOnly();
+            if (params.cleanConfirm && app.isIndexReadOnly()) {
+                Log.warn("--confirm-clean is ignored in read-only index mode (--allow-read-index): nothing will be deleted.");
+            }
+            await reportOrphanedAttachments(app, { remove });
         } catch (err) {
             // A failed clean boot must still release the gateway, otherwise the CLI would never exit.
             await app.shutdown();
@@ -191,9 +207,20 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         return app;
     }
 
-    await app.init();
+    try {
+        await app.init();
+    } catch (err) {
+        // A failed normal boot (e.g. the index is owned by another process) must release the
+        // gateway connection, otherwise the process hangs around logged in doing nothing.
+        await app.getDiscordClient().destroy().catch(() => undefined);
+        throw err;
+    }
 
-    if (params.startWebdavServer) {
+    if (params.allowReadIndex) {
+        Log.info("Read-only index mode (--allow-read-index): no servers will start.");
+    }
+
+    if (params.startWebdavServer && !params.allowReadIndex) {
         const web = express();
 
         const serverLaunchOptions: ServerOptions = {
@@ -306,8 +333,13 @@ export async function envBoot() {
     const stagingUseRamFs = process.argv.includes("--use-ram-fs");
     const clean = process.argv.includes("--clean");
     const confirmClean = process.argv.includes("--confirm-clean");
+    const allowReadIndex = process.argv.includes("--allow-read-index")
+        || (getEnv("ALLOW_READ_INDEX", "Load the filesystem index read-only instead of taking the writer lease", "boolean", false) as boolean);
     if (confirmClean && !clean) {
         Log.warn("--confirm-clean only has an effect together with --clean; nothing will be deleted.");
+    }
+    if (allowReadIndex && clean) {
+        Log.info("--clean with --allow-read-index: the scan will be report-only.");
     }
     const token = getEnv("TOKEN", "Please set the TOKEN to your bot token");
     const guildId = getEnv("GUILD_ID", "Please set the GUILD_ID to your guild id");
@@ -364,13 +396,14 @@ export async function envBoot() {
         tlsKey: tlsKey || undefined,
         tlsCert: tlsCert || undefined,
         tlsChain: tlsChain || undefined,
-        startWebdavServer: !clean,
+        startWebdavServer: !clean && !allowReadIndex,
         clean,
         cleanConfirm: clean && confirmClean,
+        allowReadIndex,
     });
 
-    if (clean) {
-        // The scan is synchronous from the caller's point of view: release the gateway and exit afterwards.
+    if (clean || allowReadIndex) {
+        // The scan/inspection is synchronous from the caller's point of view: release the gateway and exit afterwards.
         await app.shutdown();
         process.exit(0);
     }
@@ -412,5 +445,8 @@ if (require.main === module) {
         console.trace(reason);
     });
 
-    envBoot();
+    envBoot().catch((err) => {
+        console.trace(err);
+        process.exit(1);
+    });
 }

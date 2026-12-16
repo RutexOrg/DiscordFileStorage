@@ -1,9 +1,13 @@
-import fs from "fs";
-import path from "path";
 import { pipeline } from "stream/promises";
 import { Readable } from "stream";
 
-import { LocalDiFSIndexLock, DiFSIndexLockedError } from "../src/fs/DiFSIndexLock.js";
+import { DiFSIndexLockedError } from "../src/fs/DiFSIndexLock.js";
+import DiscordDiFSIndexLock from "../src/fs/DiscordDiFSIndexLock.js";
+import {
+    parseDiFSMetadataLock,
+    withDiFSIndexLockLine,
+    type DiFSMetadataLockRecord,
+} from "../src/fs/DiFSMetadataLock.js";
 import { DiFSError } from "../src/fs/DiFSError.js";
 import { baseDiFSPath, isAtOrBelow, normalizeDiFSPath, parentDiFSPath } from "../src/fs/DiFSPath.js";
 import DiFS, { type IDiFSHost } from "../src/fs/DiFS.js";
@@ -13,7 +17,6 @@ import {
     filesChannelMessages,
     flushDeletionQueue,
     get,
-    listFiles,
     makeData,
     request,
     tempDir,
@@ -56,42 +59,6 @@ test("DiFSPath structural normalization matches the transports' historical rules
     assert.ok(isAtOrBelow("/a/b/c", "/a/b"));
     assert.ok(isAtOrBelow("/a/b", "/a/b"));
     assert.not.ok(isAtOrBelow("/a/bc", "/a/b"));
-});
-
-test("LocalDiFSIndexLock: a second writer is refused, read-only inspection is allowed, stale owners are replaced", async () => {
-    const directory = tempDir("dicloud-indexlock-");
-    try {
-        const lock = new LocalDiFSIndexLock(directory);
-        const info = { guildId: "g1", metaChannelId: "m1" };
-        const first = await lock.acquire(info, { allowReadIndex: false });
-        assert.is(first.mode, "write");
-
-        let refused: unknown;
-        try {
-            await lock.acquire(info, { allowReadIndex: false });
-        } catch (err) {
-            refused = err;
-        }
-        assert.ok(refused instanceof DiFSIndexLockedError, "second writer refused: " + String(refused));
-
-        const reader = await lock.acquire(info, { allowReadIndex: true });
-        assert.is(reader.mode, "read");
-        await reader.release();
-
-        // Simulate a crashed owner: point the record at a pid that does not exist on this host.
-        const [lockFile] = listFiles(directory).filter((name) => name.endsWith(".lock.json"));
-        const recordPath = path.join(directory, lockFile);
-        const record = JSON.parse(fs.readFileSync(recordPath, "utf8")) as { pid: number };
-        record.pid = 999_999_999;
-        fs.writeFileSync(recordPath, JSON.stringify(record));
-
-        const takeover = await lock.acquire(info, { allowReadIndex: false });
-        assert.is(takeover.mode, "write");
-        await takeover.release();
-        await first.release();
-    } finally {
-        fs.rmSync(directory, { recursive: true, force: true });
-    }
 });
 
 test("chunk pins are reference-counted: deletion stays deferred until the last reader releases", async () => {
@@ -243,4 +210,156 @@ test("an open read pins its chunks: deleting the file mid-read cannot pull bytes
             assert.not.ok(filesChannelMessages(t.discord).includes(id), "chunks are deleted after the read closes");
         }
     });
+});
+
+/* ----------------------------------------------------------------------------------------- */
+/* Discord-backed index lock (claim lives in the metadata message content)                     */
+/* ----------------------------------------------------------------------------------------- */
+
+function fakeMetadataHost(initialContent: string, editedAt: number = Date.now()) {
+    const state = {
+        content: initialContent,
+        editedAt,
+        onEdit: undefined as ((content: string) => void) | undefined,
+    };
+    return {
+        state,
+        host: {
+            readMetadataContent: async () => ({ content: state.content, editedAt: state.editedAt }),
+            editMetadataContent: async (content: string) => {
+                state.content = content;
+                state.editedAt = Date.now();
+                state.onEdit?.(content);
+            },
+        },
+    };
+}
+
+function lockRecord(overrides: Partial<DiFSMetadataLockRecord> = {}): DiFSMetadataLockRecord {
+    const now = new Date().toISOString();
+    return { v: 1, token: "token-1", host: "other-host", pid: 4242, startedAt: now, heartbeatAt: now, ...overrides };
+}
+
+test("the di-lock line round-trips through parse/insert/replace/remove without touching other lines", async () => {
+    const content = "DiscordFS Metadata ✔\n\nLast saved: someday\nHash: (abc)";
+    const record = lockRecord();
+    const withLock = withDiFSIndexLockLine(content, record);
+    assert.equal(parseDiFSMetadataLock(withLock), record);
+    assert.ok(withLock.includes("Last saved: someday") && withLock.includes("Hash: (abc)"), "other lines preserved");
+
+    const replaced = withDiFSIndexLockLine(withLock, lockRecord({ token: "token-2" }));
+    assert.is(parseDiFSMetadataLock(replaced)?.token, "token-2");
+    assert.is(replaced.split("\n").filter((line) => line.startsWith("di-lock:")).length, 1, "still exactly one lock line");
+
+    const removed = withDiFSIndexLockLine(replaced, null);
+    assert.is(parseDiFSMetadataLock(removed), undefined);
+    assert.is(removed, content, "removal restores the original content byte for byte");
+});
+
+test("Discord lock: claim, refusal of a second writer, read lease, and release removes only our token", async () => {
+    const fake = fakeMetadataHost("DiscordFS Metadata ✔\n\nLast saved: x");
+    const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
+    const info = { guildId: "g1", metaChannelId: "m1" };
+
+    const lease = await lock.acquire(info, { allowReadIndex: false });
+    assert.is(lease.mode, "write");
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId);
+    assert.ok(fake.state.content.includes("Last saved: x"), "claim preserved the rest of the message");
+
+    let refused: unknown;
+    try {
+        await lock.acquire(info, { allowReadIndex: false });
+    } catch (err) {
+        refused = err;
+    }
+    assert.ok(refused instanceof DiFSIndexLockedError, "second writer refused: " + String(refused));
+    assert.is((refused as DiFSIndexLockedError).ownerPid, process.pid);
+
+    const reader = await lock.acquire(info, { allowReadIndex: true });
+    assert.is(reader.mode, "read");
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId, "a read lease edits nothing");
+    await reader.release();
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId, "read release touches nothing");
+
+    await lease.release();
+    assert.is(parseDiFSMetadataLock(fake.state.content), undefined, "release removed our token line");
+    assert.ok(fake.state.content.includes("Last saved: x"), "the rest of the message survived cleanup");
+    await lease.release(); // idempotent
+    assert.is(parseDiFSMetadataLock(fake.state.content), undefined);
+
+    const again = await lock.acquire(info, { allowReadIndex: false });
+    assert.is(again.mode, "write", "the index is claimable again after cleanup");
+    await again.release();
+});
+
+test("Discord lock: a stale owner's token is taken over", async () => {
+    const stale = lockRecord({ token: "old-token", heartbeatAt: new Date(Date.now() - 600_000).toISOString() });
+    const fake = fakeMetadataHost(withDiFSIndexLockLine("DiscordFS Metadata ✔", stale), Date.now() - 600_000);
+    const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
+
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    assert.not.ok(lease.ownerId === "old-token", "a fresh token replaced the stale one");
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId);
+    await lease.release();
+});
+
+test("Discord lock: a claim overwritten inside the settle window loses to the surviving token", async () => {
+    const fake = fakeMetadataHost("DiscordFS Metadata ✔");
+    const foreign = lockRecord({ token: "foreign-token" });
+    // Simulate the other claimant's edit landing right after ours, before the verify re-read.
+    fake.state.onEdit = () => {
+        fake.state.onEdit = undefined;
+        fake.state.content = withDiFSIndexLockLine(fake.state.content, foreign);
+    };
+    const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
+
+    let refused: unknown;
+    try {
+        await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    } catch (err) {
+        refused = err;
+    }
+    assert.ok(refused instanceof DiFSIndexLockedError, "the overwritten claimant refuses: " + String(refused));
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "the winner's token is untouched");
+});
+
+test("Discord lock: losing the lock fences via verifyStillOwned and release never removes a foreign token", async () => {
+    const fake = fakeMetadataHost("DiscordFS Metadata ✔");
+    const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+
+    let lostCalls = 0;
+    lease.onLost = () => { lostCalls++; };
+    assert.is(await lease.verifyStillOwned?.(), true);
+
+    // Another host takes over (its edit lands in the message).
+    const foreign = lockRecord({ token: "foreign-token" });
+    fake.state.content = withDiFSIndexLockLine(fake.state.content, foreign);
+    fake.state.editedAt = Date.now();
+
+    assert.is(await lease.verifyStillOwned?.(), false, "verification reports the loss");
+    assert.is(lease.isLost?.(), true);
+    assert.is(lostCalls, 1, "onLost fired exactly once");
+    assert.is(await lease.verifyStillOwned?.(), false);
+    assert.is(lostCalls, 1, "onLost does not fire again");
+
+    await lease.release();
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "release left the foreign token alone");
+});
+
+test("the running app carries its lock token in the metadata message and removes it on shutdown", async () => {
+    let metaChannel: ReturnType<DICloudApp["getMetadataChannel"]> | undefined;
+    let duringContent = "";
+    await withApp(async (t) => {
+        metaChannel = t.app.getMetadataChannel();
+        const messages = await metaChannel.messages.fetch({ limit: 1 });
+        duringContent = [...messages.values()][0].content;
+        assert.ok(parseDiFSMetadataLock(duringContent), "lock token present while running: " + duringContent.split("\n")[1]);
+    });
+
+    assert.ok(duringContent.includes("di-lock:"), "the token was in the message during the run");
+    const messages = await metaChannel!.messages.fetch({ limit: 1 });
+    const afterContent = [...messages.values()][0].content;
+    assert.is(parseDiFSMetadataLock(afterContent), undefined, "shutdown cleanup removed the token line");
+    assert.ok(afterContent.includes("DiscordFS Metadata"), "the metadata message itself is intact after cleanup");
 });

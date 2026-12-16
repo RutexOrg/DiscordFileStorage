@@ -56,12 +56,13 @@ async function seedCleanupDiscord() {
             encrypted: false,
         }),
     };
+    const metadataAttachment = Buffer.from(JSON.stringify(metadata));
     await discord.sendMessage(metaChannel.id, {
         content: "DiscordFS Metadata ✔",
-        files: [{ attachment: Buffer.from(JSON.stringify(metadata)), name: "discordfs.json" }],
+        files: [{ attachment: metadataAttachment, name: "discordfs.json" }],
     });
 
-    return { handle, filesChannel, orphan };
+    return { handle, filesChannel, metaChannel, orphan, metadataAttachment };
 }
 
 function cleanBootParams(stagingDirectory: string) {
@@ -73,6 +74,7 @@ function cleanBootParams(stagingDirectory: string) {
         stagingDirectory,
         stagingFallbackDirectories: [],
         webdavPort: 0,
+        indexLockSettleMs: 0,
     };
 }
 
@@ -109,7 +111,7 @@ test("clean scan reports attachments whose message no file references", async ()
 });
 
 test("--clean boots without WebDAV/staging, finds leftovers and leaves the metadata untouched", async () => {
-    const { handle, filesChannel, orphan } = await seedCleanupDiscord();
+    const { handle, filesChannel, metaChannel, orphan, metadataAttachment } = await seedCleanupDiscord();
     const { discord } = handle;
 
     const editsBefore = discord.stats().edits;
@@ -135,13 +137,18 @@ test("--clean boots without WebDAV/staging, finds leftovers and leaves the metad
         fs.rmSync(stagingDirectory, { recursive: true, force: true });
     }
 
-    assert.is(discord.stats().edits, editsBefore, "clean mode does not write the metadata");
+    // The index lock claim+release are the only edits: content ends up byte-identical (token line
+    // gone) and the discordfs.json attachment is never rewritten by a clean boot.
+    assert.is(discord.stats().edits, editsBefore + 2, "only the lock claim and its cleanup edited the message");
+    const metadataAfter = discord.getMessages(metaChannel.id)[0];
+    assert.is(metadataAfter.content, "DiscordFS Metadata ✔", "no lock token is left behind in the content");
+    assert.ok(metadataAfter.attachments[0].data.equals(metadataAttachment), "the index attachment is untouched");
     assert.is(discord.stats().deletes, 0, "clean mode is a dry run");
     assert.ok(discord.getMessage(filesChannel.id, orphan.id));
 });
 
 test("--clean --confirm-clean deletes the orphaned messages from the provider", async () => {
-    const { handle, filesChannel, orphan } = await seedCleanupDiscord();
+    const { handle, filesChannel, metaChannel, orphan, metadataAttachment } = await seedCleanupDiscord();
     const { discord } = handle;
 
     const editsBefore = discord.stats().edits;
@@ -165,6 +172,9 @@ test("--clean --confirm-clean deletes the orphaned messages from the provider", 
         fs.rmSync(stagingDirectory, { recursive: true, force: true });
     }
 
-    assert.is(discord.stats().edits, editsBefore, "clean mode does not write the metadata");
+    assert.is(discord.stats().edits, editsBefore + 2, "only the lock claim and its cleanup edited the message");
+    const metadataAfter = discord.getMessages(metaChannel.id)[0];
+    assert.is(metadataAfter.content, "DiscordFS Metadata ✔", "no lock token is left behind in the content");
+    assert.ok(metadataAfter.attachments[0].data.equals(metadataAttachment), "the index attachment is untouched");
     assert.is(discord.stats().deletes, 1);
 });

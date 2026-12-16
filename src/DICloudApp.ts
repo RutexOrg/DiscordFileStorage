@@ -18,7 +18,9 @@ import CopyService from './copy/CopyService.js';
 import SnapshotStore, { SnapshotOptions } from './backup/SnapshotStore.js';
 import DiFS from './fs/DiFS.js';
 import DiFSMetadataStore, { type DiFSMetadataSaveOptions } from './fs/DiFSMetadataStore.js';
-import { LocalDiFSIndexLock, type DiFSIndexLease, type DiFSIndexLock } from './fs/DiFSIndexLock.js';
+import { DiFSIndexLockedError, type DiFSIndexLease, type DiFSIndexLock } from './fs/DiFSIndexLock.js';
+import DiscordDiFSIndexLock from './fs/DiscordDiFSIndexLock.js';
+import { formatDiFSIndexLockLine } from './fs/DiFSMetadataLock.js';
 import type { DirectoryJSON } from 'memfs/lib/volume.js';
 import { Readable, Writable } from 'stream';
 import Log from './Log.js';
@@ -54,8 +56,8 @@ export interface DICloudAppOptions extends ClientOptions {
      * this index through that mode.
      */
     allowReadIndex?: boolean;
-    /** Folder of the same-host index lock files. Tests point this at a per-app temp folder. */
-    indexLockDirectory?: string;
+    /** Settle pause between claiming the Discord index lock and verifying it stuck, in ms. Tests pass 0. */
+    indexLockSettleMs?: number;
     /** Set false to skip the index lease entirely (test doubles embedding the app machinery). */
     indexLockEnabled?: boolean;
 }
@@ -157,7 +159,17 @@ export default class DICloudApp {
         });
         this.allowReadIndexRequested = options.allowReadIndex ?? false;
         this.indexLockEnabled = options.indexLockEnabled ?? true;
-        this.indexLock = new LocalDiFSIndexLock(options.indexLockDirectory);
+        // The default lease lives inside the metadata message itself (a `di-lock:` content line),
+        // so every host — same machine or not — sees the owner the moment it fetches the message.
+        this.indexLock = new DiscordDiFSIndexLock({
+            readMetadataContent: async () => {
+                const fresh = await this.metaChannel.messages.fetch(this.metadataMessage.id).catch(() => this.metadataMessage);
+                return { content: fresh.content, editedAt: fresh.editedTimestamp ?? null };
+            },
+            editMetadataContent: async (content) => {
+                this.metadataMessage = await this.metadataMessage.edit({ content }) as unknown as Message<boolean>;
+            },
+        }, { settleMs: options.indexLockSettleMs });
         this.dfs = new DiFS(this);
     }
 
@@ -202,17 +214,20 @@ export default class DICloudApp {
         const readOnlyRequested = this.allowReadIndexRequested;
         await this.preload(!readOnlyRequested);
         await this.snapshots.init();
+        // Locate before locking: the lock claim lives in this message's content, so a refused
+        // boot never downloads the index attachment at all.
+        this.metadataMessage = await this.locateMetadataMessage(!readOnlyRequested);
         await this.acquireIndexLease(readOnlyRequested);
         if (this.indexReadOnly) {
             // Read-only index inspection (`--allow-read-index`): load only. No staging area (it
             // would clear the writer process's folder), no deletion ticker, no snapshot rotation
             // races with the writer, and saves are refused by the metadata store.
             this.cleanupMode = true;
-            await this.loadFiles(false);
+            await this.loadFilesFromMessage(this.metadataMessage);
             Log.info("DICloud initialized read-only, files loaded: ", Object.keys(this.fs.toJSON()).length);
             return;
         }
-        await this.loadFiles();
+        await this.loadFilesFromMessage(this.metadataMessage);
         this.backupFilesystemImage("boot");
         Log.info("DICloud initialized, files loaded: ", Object.keys(this.fs.toJSON()).length);
 
@@ -234,6 +249,14 @@ export default class DICloudApp {
             { guildId: this.guildId, metaChannelId: this.metaChannel.id },
             { allowReadIndex },
         );
+        // Fencing: if the lease is ever lost to another host, this process fences itself
+        // read-only at once (DiFS guardWrite + the metadata store both consult indexReadOnly).
+        this.indexLease.onLost = () => {
+            if (!this.indexReadOnly) {
+                Log.error("Index lock lost to another process: fencing this process read-only");
+            }
+            this.indexReadOnly = true;
+        };
         this.indexReadOnly = this.indexLease.mode === "read";
         if (this.indexReadOnly) {
             Log.info("Index lease is read-only (--allow-read-index): this process will not write the index.");
@@ -259,8 +282,9 @@ export default class DICloudApp {
         await this.snapshots.init();
         // Cleanup must not run against an index another process is writing (its in-flight
         // chunks would look orphaned) — unless it was asked for read-only inspection.
+        this.metadataMessage = await this.locateMetadataMessage(false);
         await this.acquireIndexLease(this.allowReadIndexRequested);
-        await this.loadFiles(false);
+        await this.loadFilesFromMessage(this.metadataMessage);
         if (!this.indexReadOnly) {
             this.backupFilesystemImage("boot");
         }
@@ -359,9 +383,13 @@ export default class DICloudApp {
     }
 
 
-    private async loadFiles(createIfMissing = true) {
+    /**
+     * Finds (or, on a normal boot, creates) the single metadata message. This runs *before* the
+     * index lock is acquired and before the attachment is downloaded: the lock claim lives in
+     * this message's content, so a refused boot touches nothing else.
+     */
+    private async locateMetadataMessage(createIfMissing = true): Promise<Message<boolean>> {
         const messages = await this.getAllMessages(this.getMetadataChannel().id);
-        let message; // meta message
 
         // check if there is a message with the metadata info. If not, create one (normal boot only).
         if (messages.length == 0) { // no messages
@@ -371,19 +399,21 @@ export default class DICloudApp {
                     "Refusing to clean: without the file index every attachment would look orphaned.",
                 );
             }
-            message = await this.getMetadataChannel().send({
+            return await this.getMetadataChannel().send({
                 files: [{
                     attachment: Buffer.from("{}"), // empty json file
                     name: "discordfs.json"
                 }],
                 content: this.medataInfoMessage
-            })
+            });
         } else if (messages.length == 1) { // one message
-            message = messages[0];
-        } else {
-            throw new Error("Invalid amount of messages in metadata channel, there should only be one message. Maybe wrong channel is provided?");
+            return messages[0] as Message<boolean>;
         }
+        throw new Error("Invalid amount of messages in metadata channel, there should only be one message. Maybe wrong channel is provided?");
+    }
 
+    /** Downloads and parses the `discordfs.json` attachment of an already-located metadata message. */
+    private async loadFilesFromMessage(message: Message<boolean>) {
         if (message.attachments.size != 1) {
             throw new Error("Invalid amount of attachments in metadata message");
         }
@@ -448,12 +478,24 @@ export default class DICloudApp {
 
         const file = JSON.stringify(json);
         try {
+            // Fencing: never overwrite an index another host now owns. The lease re-reads the
+            // message and reports whether our token is still the one in it; a lost lease also
+            // fences this process read-only via onLost.
+            const lease = this.indexLease;
+            if (this.indexLockEnabled && lease?.verifyStillOwned && !(await lease.verifyStillOwned())) {
+                throw new DiFSIndexLockedError("Index lock was lost to another process; refusing to save over its index");
+            }
+            const lockRecord = lease?.currentLockRecord?.();
+
             await this.metadataMessage.edit({
                 files: [{
                     name: "discordfs.json",
                     attachment: Buffer.from(file)
                 }],
+                // The lock line survives every save (this edit doubles as a heartbeat), so other
+                // hosts always see the current owner in the message they fetch at startup.
                 content: this.medataInfoMessage
+                    + (lockRecord ? '\n' + formatDiFSIndexLockLine(lockRecord) : '')
                     + '\n\n' + 'Last saved: ' + new Date().toLocaleString()
                     + '\n' + 'Database Size: ' + file.length + ' bytes (' + Math.floor(file.length / MAX_CHUNK_SIZE * 100) + ' %)'
                     + '\n' + 'Files: ' + Object.keys(json).length + ' files'
