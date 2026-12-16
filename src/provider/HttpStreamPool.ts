@@ -1,12 +1,12 @@
-import Log from "./Log.js";
+import Log from "../Log.js";
 // Bun provides a global structuredClone; no polyfill needed.
-import client from "./helper/AxiosInstance.js";
+import client from "../helper/AxiosInstance.js";
 
 import { AxiosError } from "axios";
-import { IChunkInfo, IFile } from "./file/IFile.js";
+import { IChunkInfo, IFile } from "../file/IFile.js";
 import { Readable, PassThrough, Transform, type TransformCallback } from "stream";
-import type { IByteRange } from "./provider/BaseProvider.js";
-// import { patchEmitter } from "./helper/EventPatcher.js";
+import type { IByteRange } from "./BaseProvider.js";
+// import { patchEmitter } from "../helper/EventPatcher.js";
 
 
 export default class HttpStreamPool {

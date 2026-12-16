@@ -18,8 +18,6 @@ export interface IUploadHost {
     getFs(): VolumeEx;
     getStaging(): StagingArea;
     getProvider(): BaseProvider;
-    /** Only the channel id is used (to queue chunk deletions). */
-    getFilesChannel(): { id: string };
     shouldEncryptFiles(): boolean;
     markForUpload(): void;
     /** Decrypted read stream of a committed file; used to seed appends (`seed` below). */
@@ -224,7 +222,6 @@ export default class UploadService {
             return;
         }
         provider.addToDeletionQueue(pieces.map((piece) => ({
-            channel: this.host.getFilesChannel().id,
             message: piece.id,
             providerId: piece.providerId,
         })));

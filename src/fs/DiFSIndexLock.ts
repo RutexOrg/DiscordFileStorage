@@ -43,11 +43,7 @@ export interface DiFSIndexLock {
 }
 
 export class DiFSIndexLockedError extends Error {
-    constructor(
-        message: string,
-        public readonly ownerPid?: number,
-        public readonly ownerStartedAt?: string,
-    ) {
+    constructor(message: string) {
         super(message);
         this.name = "DiFSIndexLockedError";
     }

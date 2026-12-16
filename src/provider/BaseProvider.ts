@@ -22,8 +22,11 @@ export interface IStagedCipher {
     decrypt(source: Readable): Readable;
 }
 export interface IDelayedDeletionEntry {
-    /** Discord-style locator fields, retained for the providers that use them. */
-    channel: string;
+    /**
+     * Provider-native locator of the piece to delete (a Discord message id, a Telegram id, …).
+     * The holding provider knows how to address it — no container/channel concept leaks into the
+     * shared contract.
+     */
     message: string;
     /** Which provider holds this piece. Absent = this provider (legacy callers). */
     providerId?: string;
@@ -39,19 +42,23 @@ export interface IByteRange {
 }
 
 /**
- * The subset of the host application a provider needs: the encryption password. Providers depend
- * only on this narrow port (a Discord provider adds its own via its host interface), never on the
- * whole app — that is what keeps provider implementations independent of the rest of the system.
+ * Everything a provider needs to know about encryption: plain configuration values handed over by
+ * the composition root at construction. Providers deliberately depend on no host/app object and
+ * not on `DiFS` either (DiFS sits *above* providers and calls them; the reverse would be a cycle).
  */
-export interface IProviderHost {
-    getEncryptPassword(): string;
-    shouldEncryptFiles(): boolean;
+export interface ProviderEncryptionConfig {
+    /** Encryption password (empty = no password; legacy encrypted files then derive the old key). */
+    password: string;
+    /** Whether new files are written encrypted. Defaults to "a password is set". */
+    enabled?: boolean;
 }
 
 export default abstract class BaseProvider {
     private static readonly KEY_CACHE_LIMIT = 64;
 
-    private _app: IProviderHost;
+    private readonly encryptPasswordValue: string;
+    /** Whether new files written through this provider are encrypted. */
+    protected readonly encryptionEnabled: boolean;
     private fileDeletionQueue: Array<IDelayedDeletionEntry> = [];
     /**
      * Provider chunk ids whose physical deletion is deferred because an in-flight reader (a server-side
@@ -70,12 +77,9 @@ export default abstract class BaseProvider {
      */
     private readonly keyCache = new Map<string, Uint8Array>();
 
-    public constructor(app: IProviderHost, private readonly _providerId: string = "discord") {
-        this._app = app;
-    }
-
-    public get client() {
-        return this._app;
+    public constructor(encryption: ProviderEncryptionConfig, private readonly _providerId: string) {
+        this.encryptPasswordValue = encryption.password;
+        this.encryptionEnabled = encryption.enabled ?? encryption.password.length > 0;
     }
 
     /** Stable identity of this provider in configuration and in chunk references. */
@@ -181,7 +185,7 @@ export default abstract class BaseProvider {
      * KDF change have no salt and keep the zero-padded password key, so every existing file stays readable.
      */
     private keyFor(salt?: Uint8Array): Uint8Array {
-        const password = this.client.getEncryptPassword();
+        const password = this.encryptPasswordValue;
         if (!salt || salt.length === 0) {
             return utf8ToBytes(ensureStringLength(password, 32));
         }
@@ -391,8 +395,28 @@ export default abstract class BaseProvider {
 
 
     /**
-   * Method that should be used to implement queue for deleting files from provider. Queue is used to prevent ratelimiting and other blocking issues.
-   */
+     * Minimum pause between two physical deletions issued by this provider (0 = no pacing).
+     * Each provider sets its own cadence against its rate limits; the core merely calls
+     * {@link processDeletionQueue} on its tick and the provider decides whether anything is due.
+     */
+    protected deletionIntervalMs = 0;
+    private nextDeletionAt = 0;
+
+    /** True when this provider's deletion cadence allows processing one entry now. */
+    protected deletionDue(now = Date.now()): boolean {
+        return now >= this.nextDeletionAt;
+    }
+
+    /** Records that a deletion was just issued, arming the provider's own cadence for the next one. */
+    protected scheduleNextDeletion(now = Date.now()): void {
+        this.nextDeletionAt = now + this.deletionIntervalMs;
+    }
+
+    /**
+     * Processes queued deletions (at most as many as this provider's own cadence allows right
+     * now). Called regularly by the core (`DiFS.tick`, driven by the host timer) for coordination;
+     * each provider paces and retries internally against its own rate limits.
+     */
     public abstract processDeletionQueue(): Promise<void>;
 
     /**
@@ -473,7 +497,7 @@ export default abstract class BaseProvider {
      * @returns created file struct with all data about file.
      */
     public async uploadFile(buffer: Buffer, name: string): Promise<IFile> {
-        const file = createVFile(name, 0, this.client.shouldEncryptFiles());
+        const file = createVFile(name, 0, this.encryptionEnabled);
         const stream = await this.createWriteStream(file);
 
         return new Promise(async (resolve, reject) => {

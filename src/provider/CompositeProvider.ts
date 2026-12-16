@@ -108,8 +108,8 @@ export default class CompositeProvider extends BaseProvider {
     private readonly encryptionRecordPlainSize: number;
     private readonly logicalChunkSize: number;
 
-    constructor(app: ConstructorParameters<typeof BaseProvider>[0], entries: CompositeProviderEntryConfig[], options: CompositeProviderOptions = {}) {
-        super(app, options.groupId ?? "composite");
+    constructor(encryption: ConstructorParameters<typeof BaseProvider>[0], entries: CompositeProviderEntryConfig[], options: CompositeProviderOptions = {}) {
+        super(encryption, options.groupId ?? "composite");
         if (entries.length === 0) {
             throw new Error("CompositeProvider needs at least one provider");
         }
@@ -642,7 +642,6 @@ export default class CompositeProvider extends BaseProvider {
                     // Abandoned pieces must not leak: queue them for deletion on the member that got them.
                     if (result.pieces.length > 0) {
                         entry.provider.addToDeletionQueue(result.pieces.map((piece) => ({
-                            channel: "",
                             message: piece.id,
                             providerId: entry.id,
                         })));

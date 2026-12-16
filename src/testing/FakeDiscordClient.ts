@@ -182,13 +182,20 @@ export class FakeMessageManager {
     }
 
     /** With a message id returns that message, with options returns a collection (newest first). */
-    async fetch(idOrOptions: string | FetchMessagesOptions): Promise<FakeMessage | Collection<string, FakeMessage>> {
+    async fetch(idOrOptions: string | FetchMessagesOptions | { message?: string; force?: boolean }): Promise<FakeMessage | Collection<string, FakeMessage>> {
         if (typeof idOrOptions === "string") {
             return new FakeMessage(this.client, this.client.discord.getMessage(this.channelId, idOrOptions));
         }
+        // Single-message fetch by options object (discord.js: { message, force }) — like the real
+        // manager, always built from the current record, never a stale cached object.
+        if (typeof (idOrOptions as { message?: unknown })?.message === "string") {
+            const messageId = (idOrOptions as { message: string }).message;
+            return new FakeMessage(this.client, this.client.discord.getMessage(this.channelId, messageId));
+        }
+        const manyOptions = idOrOptions as FetchMessagesOptions;
         const options: FakeFetchMessagesOptions = {
-            ...(idOrOptions?.limit !== undefined ? { limit: idOrOptions.limit } : {}),
-            ...(idOrOptions?.before ? { before: String(idOrOptions.before) } : {}),
+            ...(manyOptions?.limit !== undefined ? { limit: manyOptions.limit } : {}),
+            ...(manyOptions?.before ? { before: String(manyOptions.before) } : {}),
         };
         const records = this.client.discord.fetchMessages(this.channelId, options);
         return new Collection(records.map((record) => [record.id, new FakeMessage(this.client, record)]));

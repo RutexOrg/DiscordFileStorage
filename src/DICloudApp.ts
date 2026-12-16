@@ -2,12 +2,10 @@ import nodeFS from 'fs';
 import os from 'os';
 import path from 'path';
 import http from 'http';
-import DiscordFileProvider, { MAX_CHUNK_SIZE } from './provider/DiscordFileProvider.js';
-import axios from './helper/AxiosInstance.js';
-import { IFile, IFilesDesc } from './file/IFile.js';
-import { ChannelType, Client, ClientOptions, FetchMessagesOptions, Guild, Message, TextChannel } from 'discord.js';
+import { createStorageProvider, type StorageProviderConfig } from './provider/ProviderFactory.js';
+import { IFile } from './file/IFile.js';
+import { ChannelType, Client, ClientOptions, Guild, Message, TextChannel } from 'discord.js';
 import VolumeEx from './file/VolumeEx.js';
-import objectHash from "object-hash";
 import { printAndExit } from './helper/utils.js';
 import BaseProvider, { type IByteRange } from './provider/BaseProvider.js';
 import WebdavServer from './webdav/WebdavServer.js';
@@ -19,30 +17,18 @@ import CopyService from './copy/CopyService.js';
 import SnapshotStore, { SnapshotOptions } from './backup/SnapshotStore.js';
 import DiFS from './fs/DiFS.js';
 import DiFSMetadataStore, { type DiFSMetadataSaveOptions } from './fs/DiFSMetadataStore.js';
-import { DiFSIndexLockedError, type DiFSIndexLease, type DiFSIndexLock } from './fs/DiFSIndexLock.js';
-import DiscordDiFSIndexLock from './fs/DiscordDiFSIndexLock.js';
-import CompositeProvider, { type CompositeProviderEntryConfig, type ProviderMode, type ProviderRuntimeState } from './provider/CompositeProvider.js';
+import type { DiFSIndexLease } from './fs/DiFSIndexLock.js';
+import CompositeProvider, { type ProviderMode, type ProviderRuntimeState } from './provider/CompositeProvider.js';
 import RepairService from './provider/RepairService.js';
 import { auditFileRecoverability, type IBootAuditResult } from './provider/chunkModel.js';
 import { LocalFileIndexStore, StubIndexStore, type IndexStore } from './fs/IndexStore.js';
-import DiscordIndexStore from './fs/DiscordIndexStore.js';
-import { formatDiFSIndexLockLine } from './fs/DiFSMetadataLock.js';
+import DiscordIndexStore, { fetchAllChannelMessages } from './fs/DiscordIndexStore.js';
 import type { DirectoryJSON } from 'memfs/lib/volume.js';
 import { Readable, Writable } from 'stream';
 import Log from './Log.js';
 
-/** One storage provider taking part in this app, by config (the app constructs Discord itself). */
-export interface DICloudProviderConfig {
-    id: string;
-    mode: ProviderMode;
-    /** Pre-built provider instance (tests/fakes). When absent, the app builds it by id. */
-    provider?: BaseProvider;
-    /** Discord chunk size override (only for the built-in Discord provider). */
-    chunkSize?: number;
-    maxPartSize?: number;
-    uploadConcurrency?: number;
-    failedUploadRetryTimeMs?: number;
-}
+/** Storage provider configuration (defined with the provider factory; re-exported for callers). */
+export type DICloudProviderConfig = StorageProviderConfig;
 
 export interface DICloudAppOptions extends ClientOptions {
     metaChannelName: string;
@@ -85,7 +71,7 @@ export interface DICloudAppOptions extends ClientOptions {
      * all entries must declare the same mode (single/nas/parallel) or boot refuses; the entries are
      * composed behind one `CompositeProvider`.
      */
-    storageProviders?: DICloudProviderConfig[];
+    storageProviders?: StorageProviderConfig[];
     /** Encryption record size for new files written through a composite provider. */
     encryptionRecordPlainSize?: number;
     /**
@@ -111,7 +97,6 @@ export default class DICloudApp {
     private encryptPassword;
 
 
-    private metadataMessage!: Message<boolean>;
     private fs!: VolumeEx;
 
     private saveToDisk: boolean = false;
@@ -119,7 +104,6 @@ export default class DICloudApp {
     private tickInterval: NodeJS.Timeout | undefined;
     private tickIntervalTime: number = 1000;
 
-    private readonly medataInfoMessage: string = "DiscordFS Metadata ✔";
 
     private guild!: Guild;
     private metaChannel!: TextChannel;
@@ -144,7 +128,6 @@ export default class DICloudApp {
     private metadataStore: DiFSMetadataStore;
     /** Protocol-agnostic filesystem core shared by every transport (WebDAV today, FTP later). */
     private dfs: DiFS;
-    private readonly indexLock: DiFSIndexLock;
     private readonly indexStore: IndexStore;
     private indexLocation: unknown;
     private readonly repairService?: RepairService;
@@ -186,21 +169,16 @@ export default class DICloudApp {
 
 
         this.guildId = guildId;
-        if (options.storageProviders?.length) {
-            const entries: CompositeProviderEntryConfig[] = options.storageProviders.map((cfg) => ({
-                id: cfg.id,
-                mode: cfg.mode,
-                provider: cfg.provider ?? this.createProviderById(cfg.id, cfg.chunkSize ?? options.chunkSize),
-                maxPartSize: cfg.maxPartSize,
-                uploadConcurrency: cfg.uploadConcurrency,
-                failedUploadRetryTimeMs: cfg.failedUploadRetryTimeMs,
-            }));
-            this.provider = new CompositeProvider(this, entries, {
-                encryptionRecordPlainSize: options.encryptionRecordPlainSize,
-            });
-        } else {
-            this.provider = new DiscordFileProvider(this, options.chunkSize);
-        }
+        // Provider assembly lives in the provider layer (`createStorageProvider`): this root only
+        // hands over the Discord client, a files-channel supplier (resolved at preload) and the
+        // encryption credentials. Providers never see this app object, nor DiFS above them.
+        this.provider = createStorageProvider(options.storageProviders, {
+            discordClient: this.discordClient,
+            getDiscordFilesChannel: () => this.filesChannel,
+            encryption: { password: this.encryptPassword },
+            discordChunkSize: options.chunkSize,
+            encryptionRecordPlainSize: options.encryptionRecordPlainSize,
+        });
         this.staging = new StagingArea(options.staging, this.provider);
         this.uploads = new UploadService(this);
         this.downloadStaging = new DownloadStaging();
@@ -213,30 +191,26 @@ export default class DICloudApp {
         });
         this.allowReadIndexRequested = options.allowReadIndex ?? false;
         this.indexLockEnabled = options.indexLockEnabled ?? true;
-        // The default lease lives inside the metadata message itself (a `di-lock:` content line),
-        // so every host — same machine or not — sees the owner the moment it fetches the message.
-        this.indexLock = new DiscordDiFSIndexLock({
-            readMetadataContent: async () => {
-                const fresh = await this.metaChannel.messages.fetch(this.metadataMessage.id).catch(() => this.metadataMessage);
-                return { content: fresh.content, editedAt: fresh.editedTimestamp ?? null };
-            },
-            editMetadataContent: async (content) => {
-                this.metadataMessage = await this.metadataMessage.edit({ content }) as unknown as Message<boolean>;
-            },
-        }, { settleMs: options.indexLockSettleMs });
         const indexProviderId = options.indexProvider ?? "discord";
         if (indexProviderId === "discord") {
+            // The Discord index store owns its metadata message and lease internally; this root
+            // only supplies the client, the (post-preload) metadata channel and three data
+            // callbacks: tree size for the persist message, the drive fallback, dirty-marking
+            // after a fallback recovery.
             this.indexStore = new DiscordIndexStore({
-                locateMetadataMessage: async (createIfMissing) => {
-                    this.metadataMessage = await this.locateMetadataMessage(createIfMissing);
-                    return this.metadataMessage;
+                client: this.discordClient,
+                getMetaChannel: () => this.metaChannel,
+                guildId: this.guildId,
+                metaChannelName: this.metaChannelName,
+                settleMs: options.indexLockSettleMs,
+                indexLockEnabled: this.indexLockEnabled,
+                getTreeSizeBytes: () => this.fs?.getTreeSizeRecursive("/") ?? 0,
+                saveToDriveFallback: () => this.saveToDrive(),
+                onFallbackLoaded: () => {
+                    if (!this.cleanupMode) {
+                        this.markForUpload();
+                    }
                 },
-                loadFromMessage: async (location) => {
-                    await this.loadFilesFromMessage(location as Message<boolean>);
-                    return this.metadataStore.toJSON();
-                },
-                acquireIndexLease: (allowReadIndex) => this.acquireLeaseFromDiscordLock(allowReadIndex),
-                persistToDiscord: (json, saveOptions) => this.persistMetadataToDiscord(json, saveOptions),
             });
         } else if (indexProviderId === "local") {
             this.indexStore = new LocalFileIndexStore(
@@ -256,17 +230,6 @@ export default class DICloudApp {
                 isIndexReadOnly: () => this.isIndexReadOnly(),
             });
         }
-    }
-
-    /**
-     * Builds a built-in provider by id. Discord is the only real one today; other ids are explicit
-     * stubs so configuration fails loudly instead of silently using the wrong backend.
-     */
-    private createProviderById(id: string, chunkSize?: number): BaseProvider {
-        if (id === "discord") {
-            return new DiscordFileProvider(this, chunkSize);
-        }
-        throw new Error("Storage provider '" + id + "' is not implemented yet (architecture stub)");
     }
 
     public shouldEncryptFiles(): boolean {
@@ -331,25 +294,6 @@ export default class DICloudApp {
 
         await this.staging.init();
         await this.downloadStaging.init();
-    }
-
-    /**
-     * Takes the single-writer lease on this index. When another process owns it the boot is
-     * refused, unless read-only inspection was requested — then the lease is shared/read-only
-     * and this process never writes the index.
-     */
-    private async acquireLeaseFromDiscordLock(allowReadIndex: boolean): Promise<DiFSIndexLease> {
-        if (!this.indexLockEnabled) {
-            return {
-                mode: allowReadIndex ? "read" : "write",
-                ownerId: "index-lock-disabled",
-                release: async () => undefined,
-            };
-        }
-        return this.indexLock.acquire(
-            { guildId: this.guildId, metaChannelId: this.metaChannel.id },
-            { allowReadIndex },
-        );
     }
 
     /**
@@ -536,102 +480,7 @@ export default class DICloudApp {
     
 
     async getAllMessages(channelId: string): Promise<Message[]> {
-        const channel = await this.discordClient.channels.fetch(channelId) as TextChannel;
-        let messages: Message[] = [];
-        let last: string | undefined;
-
-        while (true) {
-            const options: FetchMessagesOptions = { limit: 100 };
-            if (last) {
-                options.before = last;
-            }
-
-            const channelMessages = [... (await channel.messages.fetch(options)).values()];
-
-            messages = messages.concat(channelMessages);
-            Log.info("[getAllMessages] got block of " + channelMessages.length + " messages")
-            if (channelMessages.length < 100) {
-                break;
-            }
-
-            last = channelMessages.pop()!.id;
-        }
-
-        return messages;
-    }
-
-
-    /**
-     * Finds (or, on a normal boot, creates) the single metadata message. This runs *before* the
-     * index lock is acquired and before the attachment is downloaded: the lock claim lives in
-     * this message's content, so a refused boot touches nothing else.
-     */
-    private async locateMetadataMessage(createIfMissing = true): Promise<Message<boolean>> {
-        const messages = await this.getAllMessages(this.getMetadataChannel().id);
-
-        // check if there is a message with the metadata info. If not, create one (normal boot only).
-        if (messages.length == 0) { // no messages
-            if (!createIfMissing) {
-                throw new Error(
-                    "No metadata message found in the metadata channel (" + this.metaChannelName + "). " +
-                    "Refusing to clean: without the file index every attachment would look orphaned.",
-                );
-            }
-            return await this.getMetadataChannel().send({
-                files: [{
-                    attachment: Buffer.from("{}"), // empty json file
-                    name: "discordfs.json"
-                }],
-                content: this.medataInfoMessage
-            });
-        } else if (messages.length == 1) { // one message
-            return messages[0] as Message<boolean>;
-        }
-        throw new Error("Invalid amount of messages in metadata channel, there should only be one message. Maybe wrong channel is provided?");
-    }
-
-    /** Downloads and parses the `discordfs.json` attachment of an already-located metadata message. */
-    private async loadFilesFromMessage(message: Message<boolean>) {
-        if (message.attachments.size != 1) {
-            throw new Error("Invalid amount of attachments in metadata message");
-        }
-
-        const attachment = message.attachments.first()!;
-        if (attachment.name != "discordfs.json") {
-            throw new Error("Invalid attachment name in metadata message, expected discordfs.json, got: " + attachment.name);
-        }
-
-        const file = await axios.get(attachment.url, { responseType: "arraybuffer" });
-        try {
-            const data = JSON.parse(file.data.toString()) as IFilesDesc;
-
-            this.fs = this.metadataStore.loadFromJSON(data as any);
-            this.metadataMessage = message;
-
-        } catch (e) {
-            Log.error(e);
-            // Recoverability: the Discord copy may be corrupted, but a local backup written by a previous
-            // saveToDrive() call can still carry the last known good state. Try it before giving up.
-            const backupPath = os.tmpdir() + "/discordfs.json";
-            if (nodeFS.existsSync(backupPath)) {
-                try {
-                    const raw = nodeFS.readFileSync(backupPath);
-                    const data = JSON.parse(raw.toString()) as IFilesDesc;
-                    this.fs = this.metadataStore.loadFromJSON(data as any);
-                    this.metadataMessage = message;
-                    Log.info("Loaded metadata from the local backup at " + backupPath + "; the Discord copy will be repaired on the next save.");
-                    if (!this.cleanupMode) {
-                        this.markForUpload();
-                    }
-                    return;
-                } catch (backupErr) {
-                    Log.error("Local backup could not be parsed either", backupErr);
-                }
-            }
-            printAndExit("Failed to parse JSON file. Is the file corrupted?");
-        }
-
-
+        return fetchAllChannelMessages(this.discordClient, channelId);
     }
 
     /**
@@ -656,46 +505,7 @@ export default class DICloudApp {
         if (this.saveToDisk || options.forceDrive) {
             this.saveToDrive();
         }
-        if (this.indexStore.providerId !== "discord") {
-            await this.indexStore.persist(this.indexLocation, json, options);
-            return;
-        }
-        await this.persistMetadataToDiscord(json, options);
-    }
-
-    /** The Discord index save: fencing check, then edit the metadata message (lock line included). */
-    private async persistMetadataToDiscord(json: DirectoryJSON, options: DiFSMetadataSaveOptions): Promise<void> {
-        const file = JSON.stringify(json);
-        try {
-            // Fencing: never overwrite an index another host now owns. The lease re-reads the
-            // message and reports whether our token is still the one in it; a lost lease also
-            // fences this process read-only via onLost.
-            const lease = this.indexLease;
-            if (this.indexLockEnabled && lease?.verifyStillOwned && !(await lease.verifyStillOwned())) {
-                throw new DiFSIndexLockedError("Index lock was lost to another process; refusing to save over its index");
-            }
-            const lockRecord = lease?.currentLockRecord?.();
-
-            await this.metadataMessage.edit({
-                files: [{
-                    name: "discordfs.json",
-                    attachment: Buffer.from(file)
-                }],
-                // The lock line survives every save (this edit doubles as a heartbeat), so other
-                // hosts always see the current owner in the message they fetch at startup.
-                content: this.medataInfoMessage
-                    + (lockRecord ? '\n' + formatDiFSIndexLockLine(lockRecord) : '')
-                    + '\n\n' + 'Last saved: ' + new Date().toLocaleString()
-                    + '\n' + 'Database Size: ' + file.length + ' bytes (' + Math.floor(file.length / MAX_CHUNK_SIZE * 100) + ' %)'
-                    + '\n' + 'Files: ' + Object.keys(json).length + ' files'
-                    + '\n' + 'Total Size: ' + (Math.floor(this.fs.getTreeSizeRecursive("/") / 1000 / 1000)) + ' MB'
-                    + '\n' + 'Hash: (' + objectHash(json) + ')'
-            });
-        } catch (err) {
-            Log.info("Failed to save metadata message: " + err);
-            this.saveToDrive();
-            throw err;
-        }
+        await this.indexStore.persist(this.indexLocation, json, options);
     }
 
     private saveToDrive() {
@@ -722,7 +532,8 @@ export default class DICloudApp {
      * Queue is used to prevent ratelimiting and blocking the bot from doing other things.
      */
     private async tick() {
-        await this.provider.processDeletionQueue();
+        // The core coordinates provider work; each provider paces its own deletion queue.
+        await this.dfs.tick();
         if (this.repairService && !this.cleanupMode) {
             await this.repairService.processDue().catch((err) => Log.error("NAS repair scan failed", err));
         }

@@ -1,19 +1,16 @@
 import path from "path";
 import BaseProvider, { type IByteRange } from "./BaseProvider.js";
-import HttpStreamPool from '../HttpStreamPool.js';
+import HttpStreamPool from './HttpStreamPool.js';
 
-import { TextChannel, type Client } from "discord.js";
 import { Writable, Readable } from "stream";
 import { truncate } from "../helper/utils.js";
 import { IFile } from "../file/IFile.js";
 import { createMultipartEnvelope } from "./MultipartBody.js";
-import type { IProviderHost } from "./BaseProvider.js";
+import type { ProviderEncryptionConfig } from "./BaseProvider.js";
+import { DiscordTransport, type IDiscordProviderHost } from "./DiscordTransport.js";
+import type { Client, TextChannel } from "discord.js";
 
-/** The narrow host port the Discord provider needs; `DICloudApp` satisfies it structurally. */
-export interface IDiscordProviderHost extends IProviderHost {
-    getDiscordClient(): Client;
-    getFilesChannel(): TextChannel;
-}
+export type { IDiscordProviderHost } from "./DiscordTransport.js";
 
 import Log from "../Log.js";
 
@@ -26,17 +23,24 @@ export default class DiscordFileProvider extends BaseProvider {
     /** Plaintext bytes per provider chunk (and per encryption record). Defaults to the Discord limit; tests use smaller values. */
     private readonly chunkSize: number;
 
-    constructor(app: IDiscordProviderHost, chunkSize: number = MAX_CHUNK_SIZE) {
-        super(app, "discord");
+    /** The provider's own transport implementation (see `DiscordTransport`). */
+    private readonly transport: IDiscordProviderHost;
+
+    constructor(
+        client: Client,
+        getFilesChannel: () => TextChannel,
+        encryption: ProviderEncryptionConfig,
+        chunkSize: number = MAX_CHUNK_SIZE,
+    ) {
+        super(encryption, "discord");
+        this.transport = new DiscordTransport(client, getFilesChannel);
+        // Discord deletion cadence: one message deletion per second, paced by this provider
+        // itself whenever the core ticks it (see BaseProvider.deletionIntervalMs).
+        this.deletionIntervalMs = 1000;
         if (!Number.isInteger(chunkSize) || chunkSize <= ENCRYPTION_OVERHEAD) {
             throw new Error("Invalid provider chunk size: " + chunkSize);
         }
         this.chunkSize = chunkSize;
-    }
-
-    /** This provider's narrow host port (the app narrowed to what Discord storage needs). */
-    private get discordHost(): IDiscordProviderHost {
-        return this.client as IDiscordProviderHost;
     }
 
     /**
@@ -48,7 +52,6 @@ export default class DiscordFileProvider extends BaseProvider {
      * which is what makes the REST layer's own retries able to resend it.
      */
     private async sendChunkBuffer(
-        channel: TextChannel,
         multipartBody: Buffer,
         payloadSize: number,
         boundary: string,
@@ -56,32 +59,25 @@ export default class DiscordFileProvider extends BaseProvider {
         chunkNumber: number,
         isAbandoned: () => boolean,
     ): Promise<void> {
-        const response = await this.discordHost.getDiscordClient().rest.post(`/channels/${channel.id}/messages`, {
-            body: multipartBody,
-            passThroughBody: true,
-            headers: {
-                "Content-Type": `multipart/form-data; boundary=${boundary}`,
-                "Content-Length": String(multipartBody.length),
-            },
-        }) as { id: string };
+        const messageId = await this.transport.postFilesChannelMessage(multipartBody, boundary);
 
-        if (!response || typeof response.id !== "string") {
+        if (!messageId || typeof messageId !== "string") {
             throw new Error("Discord did not return a message id for the uploaded chunk");
         }
 
         if (isAbandoned()) {
             Log.info(`[${file.name}] Chunk ${chunkNumber} arrived after the upload was abandoned, deleting it.`);
-            this.addToDeletionQueue([{ channel: channel.id, message: response.id }]);
+            this.addToDeletionQueue([{ message: messageId }]);
             return;
         }
 
-        file.chunks.push({ id: response.id, size: payloadSize });
+        file.chunks.push({ id: messageId, size: payloadSize });
         Log.info(`[${file.name}] Chunk ${chunkNumber} added.`);
     }
 
     public async createRawReadStream(file: IFile, range?: IByteRange): Promise<Readable> {
         return (await (new HttpStreamPool(file, range).getDownloadStream(async (id) => {
-            return (await this.discordHost.getFilesChannel().messages.fetch(id)).attachments.first()!.url;
+            return this.transport.fetchFilesChannelAttachmentUrl(id);
         })));
     }
 
@@ -98,7 +94,6 @@ export default class DiscordFileProvider extends BaseProvider {
     public async createRawWriteStream(file: IFile): Promise<Writable> {
         Log.info(".createRawWriteStream() - file: " + file.name);
 
-        const channel = this.discordHost.getFilesChannel();
         const baseName = path.parse(truncate(file.name, 15)).name;
 
         let chunkId = 1;
@@ -159,7 +154,6 @@ export default class DiscordFileProvider extends BaseProvider {
             chunkOpen = false;
 
             await this.sendChunkBuffer(
-                channel,
                 currentBody.subarray(0, end),
                 currentPayloadSize,
                 currentBoundary,
@@ -230,26 +224,22 @@ export default class DiscordFileProvider extends BaseProvider {
     }
 
     public async processDeletionQueue(): Promise<void> {
-        if (this.deletionQueue.length > 0) {
-            const info = this.deletionQueue.shift()!;
-            const channel = this.discordHost.getDiscordClient().channels.cache.get(info.channel) as TextChannel;
+        if (this.deletionQueue.length === 0 || !this.deletionDue()) {
+            return;
+        }
+        const info = this.deletionQueue.shift()!;
+        this.scheduleNextDeletion();
 
-            Log.info(
-                "[provider] Deleting message " + info.message + " in channel " + info.channel +
-                " (" + this.deletionQueue.length + " left in queue)",
-            );
-
-            if (!channel) {
-                Log.error("Failed to find channel: " + info.channel);
-                return;
-            }
-            try {
-                await channel.messages.delete(info.message);
-                Log.info("[provider] Deleted message " + info.message + " in channel " + info.channel);
-            } catch (e) {
-                Log.error(e);
-                Log.error("Failed to delete message: " + info.message + " in channel: " + info.channel);
-            }
+        Log.info(
+            "[provider] Deleting message " + info.message +
+            " (" + this.deletionQueue.length + " left in queue)",
+        );
+        try {
+            await this.transport.deleteChannelMessage(info.message);
+            Log.info("[provider] Deleted message " + info.message);
+        } catch (e) {
+            Log.error(e);
+            Log.error("Failed to delete message: " + info.message);
         }
     }
 

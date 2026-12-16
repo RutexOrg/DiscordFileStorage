@@ -1,5 +1,4 @@
 import { randomUUID } from "crypto";
-import os from "os";
 import { DiFSIndexLockedError, type DiFSIndexLease, type DiFSIndexLock, type DiFSIndexLockInfo, type DiFSIndexLockOptions } from "./DiFSIndexLock.js";
 import {
     isDiFSMetadataLockFresh,
@@ -26,7 +25,7 @@ export interface DiscordDiFSIndexLockOptions {
      * it, and only the token that survived in the message wins. Default 1500ms; tests use 0.
      */
     settleMs?: number;
-    /** Claim attempts before giving up (a lock line vanishing mid-claim triggers a retry). Default 2. */
+    /** Claim attempts before giving up (a lock line vanishing mid-claim triggers a retry). Default 6. */
     claimAttempts?: number;
 }
 
@@ -36,11 +35,9 @@ function sleep(ms: number): Promise<void> {
 
 function lockedError(record: DiFSMetadataLockRecord, info: DiFSIndexLockInfo): DiFSIndexLockedError {
     return new DiFSIndexLockedError(
-        "Filesystem index for guild " + info.guildId + " is owned by pid " + record.pid +
-        " on host " + record.host + " (started " + record.startedAt + "). " +
+        "Filesystem index for guild " + info.guildId + " is owned by another process " +
+        "(lock heartbeat " + record.heartbeatAt + "). " +
         "Refusing to load it in a second writer; use --allow-read-index for a read-only inspection.",
-        record.pid,
-        record.startedAt,
     );
 }
 
@@ -64,7 +61,7 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
         this.heartbeatMs = options.heartbeatMs ?? 20_000;
         this.staleMs = options.staleMs ?? 90_000;
         this.settleMs = options.settleMs ?? 1500;
-        this.claimAttempts = options.claimAttempts ?? 2;
+        this.claimAttempts = options.claimAttempts ?? 6;
     }
 
     public async acquire(info: DiFSIndexLockInfo, options: DiFSIndexLockOptions): Promise<DiFSIndexLease> {
@@ -78,6 +75,7 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
         }
 
         const token = randomUUID();
+        let lastObserved = "no lock line";
         for (let attempt = 0; attempt < this.claimAttempts; attempt++) {
             const current = await this.host.readMetadataContent();
             const parsed = parseDiFSMetadataLock(current.content);
@@ -90,11 +88,7 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
 
             const now = new Date().toISOString();
             const record: DiFSMetadataLockRecord = {
-                v: 1,
                 token,
-                host: os.hostname(),
-                pid: process.pid,
-                startedAt: now,
                 heartbeatAt: now,
             };
             await this.host.editMetadataContent(withDiFSIndexLockLine(current.content, record));
@@ -102,19 +96,39 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
             if (this.settleMs > 0) {
                 await sleep(this.settleMs);
             }
-            const verify = await this.host.readMetadataContent();
-            const verified = parseDiFSMetadataLock(verify.content);
-            if (verified?.token === token) {
-                return this.startLease(record);
+            // Verify by polling: one read can miss the claim (read-after-write lag) or catch the
+            // brief moment before a competing claim lands. A surviving *fresh foreign* token is a
+            // definitive loss and refuses immediately; a vanished/stale line retries the claim.
+            const pollPauseMs = this.settleMs > 0 ? Math.max(100, Math.floor(this.settleMs / 2)) : 0;
+            for (let poll = 0; poll < 3; poll++) {
+                const verify = await this.host.readMetadataContent();
+                const verified = parseDiFSMetadataLock(verify.content);
+                if (verified?.token === token) {
+                    return this.startLease(record);
+                }
+                if (verified && isDiFSMetadataLockFresh(verified, verify.editedAt, Date.now(), this.staleMs)) {
+                    throw lockedError(verified, info);
+                }
+                lastObserved = verified
+                    ? "stale lock (heartbeat " + verified.heartbeatAt + ")"
+                    : "no lock line";
+                if (poll < 2) {
+                    await sleep(pollPauseMs);
+                }
             }
-            if (verified && isDiFSMetadataLockFresh(verified, verify.editedAt, Date.now(), this.staleMs)) {
-                throw lockedError(verified, info);
+            // The line vanished (released, or a legacy process saved over it without a lock line):
+            // pause briefly so we do not re-claim into the same overwrite window, then claim again.
+            Log.info(
+                "[DiscordDiFSIndexLock]", "Index lock claim did not stick (last observed: " + lastObserved + "), retrying",
+            );
+            if (attempt + 1 < this.claimAttempts && this.settleMs > 0) {
+                await sleep(Math.min(500, this.settleMs));
             }
-            // The line vanished (released, or a legacy process saved over it): claim again.
-            Log.info("[DiscordDiFSIndexLock]", "Index lock claim by pid " + process.pid + " did not stick, retrying");
         }
         throw new DiFSIndexLockedError(
-            "Could not verify the index lock claim for guild " + info.guildId + " after " + this.claimAttempts + " attempts; another process may be starting.",
+            "Could not verify the index lock claim for guild " + info.guildId + " after " + this.claimAttempts +
+            " attempts (last observed: " + lastObserved + "). Another process is likely overwriting the metadata " +
+            "message without a lock line (e.g. a legacy instance still saving the index) — stop it and retry.",
         );
     }
 

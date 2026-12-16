@@ -142,19 +142,20 @@ export async function reportOrphanedAttachments(
     }
 
     if (options.remove && result.orphans.length > 0) {
-        const channel = app.getFilesChannel();
         const provider = app.getProvider();
         const messageIds = [...new Set(result.orphans.map((orphan) => orphan.messageId))];
         Log.info(
             "[clean] Removing " + messageIds.length + " orphaned messages (" +
             result.orphans.length + " attachments) from the provider...",
         );
-        provider.addToDeletionQueue(messageIds.map((message) => ({
-            channel: channel.id,
-            message,
-        })));
+        provider.addToDeletionQueue(messageIds.map((message) => ({ message })));
+        // The core drives provider work: tick through DiFS and let the provider pace itself.
         while (provider.deletionQueue.length > 0) {
-            await provider.processDeletionQueue();
+            const before = provider.deletionQueue.length;
+            await app.getDiFS().tick();
+            if (provider.deletionQueue.length === before) {
+                await new Promise((resolve) => setTimeout(resolve, 100));
+            }
         }
         Log.info(
             "[clean] Removal pass finished. Orphaned attachments: " + result.orphans.length +

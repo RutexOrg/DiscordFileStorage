@@ -8,12 +8,9 @@
  * not even need the attachment.
  */
 export interface DiFSMetadataLockRecord {
-    v: 1;
     /** Random per-boot fencing token. Whoever's token is in the message owns the index. */
     token: string;
-    host: string;
-    pid: number;
-    startedAt: string;
+    /** Heartbeat timestamp; freshness fallback when the message's editedAt is unavailable. */
     heartbeatAt: string;
 }
 
@@ -27,13 +24,11 @@ export function parseDiFSMetadataLock(content: string): DiFSMetadataLockRecord |
         }
         try {
             const parsed = JSON.parse(line.slice(LOCK_LINE_PREFIX.length).trim()) as Partial<DiFSMetadataLockRecord>;
+            // Extra fields from older records (v/host/pid/startedAt) are ignored on read and
+            // dropped on the next write.
             if (typeof parsed.token === "string" && typeof parsed.heartbeatAt === "string") {
                 return {
-                    v: 1,
                     token: parsed.token,
-                    host: typeof parsed.host === "string" ? parsed.host : "",
-                    pid: typeof parsed.pid === "number" ? parsed.pid : 0,
-                    startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : "",
                     heartbeatAt: parsed.heartbeatAt,
                 };
             }

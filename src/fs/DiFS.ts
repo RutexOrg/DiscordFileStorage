@@ -572,6 +572,16 @@ export default class DiFS {
         }
     }
 
+    /**
+     * Periodic core tick, driven by the host's timer. The core coordinates *when* providers are
+     * asked to work; each provider paces its own deletion queue internally against its rate
+     * limits (see `BaseProvider.processDeletionQueue`), so one fast provider never starves or
+     * floods another behind a shared interval.
+     */
+    public async tick(): Promise<void> {
+        await this.host.getProvider().processDeletionQueue();
+    }
+
     /** Provider chunks of replaced/abandoned content are queued through here (single place). */
     public queueChunksForDeletion(chunks: IFile["chunks"]): void {
         this.host.getUploads().queueChunksForDeletion(chunks);
