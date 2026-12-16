@@ -38,12 +38,14 @@ export default abstract class BaseProvider {
     private _app: DICloudApp;
     private fileDeletionQueue: Array<IDelayedDeletionEntry> = [];
     /**
-     * Provider chunk ids whose physical deletion is deferred because an in-flight server-side copy is still
-     * reading them from the snapshot it took of its source. Deleting the source (or overwriting it) while a
-     * copy runs queues the old chunks here instead of the deletion queue, so the copy can never lose the
-     * bytes it is copying; {@link unpinChunkMessages} releases them once the copy has read everything.
+     * Provider chunk ids whose physical deletion is deferred because an in-flight reader (a server-side
+     * copy, a download, a ZIP entry) is still reading them. Deleting the source (or overwriting it) while
+     * such a reader runs queues the old chunks here instead of the deletion queue, so the reader can never
+     * lose the bytes it needs; {@link unpinChunkMessages} releases them once the last reader is done.
+     * Pins are reference-counted: two readers of the same source pin independently, and the chunks are
+     * only released when the count reaches zero.
      */
-    private readonly pinnedChunkMessages = new Set<string>();
+    private readonly pinnedChunkMessages = new Map<string, number>();
     private deferredDeletions: Array<IDelayedDeletionEntry> = [];
     /**
      * Derived scrypt keys by salt. A file keeps one salt, so the same key is needed by its upload, later
@@ -70,10 +72,15 @@ export default abstract class BaseProvider {
         }
     }
 
+    /** True while at least one reader still needs this chunk's bytes. */
+    public isChunkPinned(id: string): boolean {
+        return (this.pinnedChunkMessages.get(id) ?? 0) > 0;
+    }
+
     /** Defers physical deletion of the given chunk ids until {@link unpinChunkMessages} releases them. */
     public pinChunkMessages(ids: Iterable<string>): void {
         for (const id of ids) {
-            this.pinnedChunkMessages.add(id);
+            this.pinnedChunkMessages.set(id, (this.pinnedChunkMessages.get(id) ?? 0) + 1);
         }
         // Entries queued just before the pin (a delete racing the copy start) are held back too.
         const stillQueued: Array<IDelayedDeletionEntry> = [];
@@ -87,10 +94,15 @@ export default abstract class BaseProvider {
         this.fileDeletionQueue = stillQueued;
     }
 
-    /** Releases a pin; chunk deletions deferred by it move to the normal deletion queue. */
+    /** Releases one pin per id; chunk deletions deferred by it move to the normal deletion queue at zero. */
     public unpinChunkMessages(ids: Iterable<string>): void {
         for (const id of ids) {
-            this.pinnedChunkMessages.delete(id);
+            const count = (this.pinnedChunkMessages.get(id) ?? 0) - 1;
+            if (count > 0) {
+                this.pinnedChunkMessages.set(id, count);
+            } else {
+                this.pinnedChunkMessages.delete(id);
+            }
         }
         const stillDeferred: Array<IDelayedDeletionEntry> = [];
         for (const entry of this.deferredDeletions) {

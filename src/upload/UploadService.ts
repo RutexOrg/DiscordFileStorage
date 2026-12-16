@@ -1,11 +1,12 @@
 import path from "path";
 import type { IncomingMessage } from "http";
-import type { Writable } from "stream";
+import { Readable, Writable } from "stream";
+import { pipeline } from "stream/promises";
 import VolumeEx from "../file/VolumeEx.js";
 import { createVFile, IChunkInfo, IFile } from "../file/IFile.js";
-import BaseProvider from "../provider/BaseProvider.js";
+import BaseProvider, { type IByteRange } from "../provider/BaseProvider.js";
 import StagingArea from "../staging/StagingArea.js";
-import { IUploadSession, UploadAbortedError } from "../staging/types.js";
+import { IUploadSession, UploadAbortedError, UploadLockedError } from "../staging/types.js";
 import Log from "../Log.js";
 
 /**
@@ -20,6 +21,21 @@ export interface IUploadHost {
     getFilesChannel(): { id: string };
     shouldEncryptFiles(): boolean;
     markForUpload(): void;
+    /** Decrypted read stream of a committed file; used to seed appends (`seed` below). */
+    createReadStream(file: IFile, range?: IByteRange): Promise<Readable>;
+}
+
+/**
+ * Existing content to write before the client's bytes: the first `bytes` plaintext bytes of
+ * `file`. This is how append and resume-at-offset are built on top of a plain sequential
+ * upload session — the seed and the client body are one continuous plaintext stream, so the
+ * encryption records (when enabled) stay continuous across the seam and no record surgery is
+ * needed. The seeded bytes are re-uploaded to the provider as part of the new file.
+ */
+export interface IUploadSeed {
+    file: IFile;
+    /** Plaintext bytes of `file` to seed (the whole file for append, a prefix for resume-at-offset). */
+    bytes: number;
 }
 
 /** The upload target already exists as a folder, so no file can be stored there. */
@@ -40,6 +56,10 @@ export interface IStartUploadArgs {
      * mid-upload cancels the session instead of leaving a half-written file behind.
      */
     request?: IncomingMessage;
+    /** Transport-neutral disconnect signal (e.g. an FTP data socket closing): aborts the session. */
+    signal?: AbortSignal;
+    /** Existing plaintext bytes to write before the client's (append / resume-at-offset). */
+    seed?: IUploadSeed;
     /**
      * Marks the entry as created by this upload even when it already existed (WebDAV's `mustCreate`
      * mode, where the placeholder was created by `_create` before the upload started).
@@ -91,10 +111,14 @@ export default class UploadService {
      * publishes through the commit hook when it is done.
      */
     public async startUpload(args: IStartUploadArgs): Promise<IStartedUpload> {
-        const { targetPath: filePath, declaredSize } = args;
+        const { targetPath: filePath } = args;
         const fs = this.host.getFs();
         const staging = this.host.getStaging();
         const mapError = args.mapError ?? ((error: Error) => withHttpStatus(error, statusForError(error)));
+
+        // With a seed, the session's declared size is seed + client body: that is what the staging
+        // preflight must reserve and what listings should report as the coming size.
+        const declaredSize = args.seed && args.declaredSize !== null ? args.seed.bytes + args.declaredSize : args.declaredSize;
 
         const decision = await staging.canUseStaging(declaredSize, true);
         if (!decision.ok) {
@@ -110,9 +134,12 @@ export default class UploadService {
                 throw new UploadTargetDirectoryError(filePath);
             }
 
-            // A second upload of the same path supersedes the first one. Its rollback may remove the placeholder
-            // entry it created, so the entry is checked again right after.
-            await staging.supersede(filePath);
+            // Writer-lock: a live session owns this path exclusively. A second writer is rejected
+            // (the staging area re-checks atomically inside its per-path chain, so this early check
+            // only avoids creating a placeholder for a doomed upload).
+            if (staging.getLive(filePath)) {
+                throw mapError(new UploadLockedError("Path already has a live upload: " + filePath));
+            }
 
             const encrypted = args.encrypted ?? this.host.shouldEncryptFiles();
             let entryCreatedByUpload = args.entryCreatedHint ?? false;
@@ -157,6 +184,16 @@ export default class UploadService {
             }
             if (args.request) {
                 this.watchRequest(args.request, session, writer);
+            }
+            if (args.signal) {
+                this.watchSignal(args.signal, session, writer);
+            }
+            if (args.seed && args.seed.bytes > 0) {
+                // Client bytes must land strictly after the seeded existing content. The gate queues
+                // every client write behind the seed pump and only forwards once the seed is complete;
+                // the raw session writer is also what watchRequest/watchSignal observe.
+                const seedPromise = this.pumpSeed(args.seed, session, writer);
+                writer = new SeedGateWriter(writer, seedPromise);
             }
             writer.on("finish", () => {
                 Log.info("[UploadService]", "Body received: " + session.toDebugString());
@@ -228,6 +265,30 @@ export default class UploadService {
         this.host.markForUpload();
     }
 
+    /** Pumps the seeded existing content into the session writer; aborts the session on any failure. */
+    private pumpSeed(seed: IUploadSeed, session: IUploadSession, writer: Writable): Promise<void> {
+        return (async () => {
+            const source = await this.host.createReadStream(seed.file, { start: 0, end: seed.bytes - 1 });
+            await pipeline(source, writer, { end: false });
+        })().catch((err) => {
+            const error = err instanceof Error ? err : new Error(String(err));
+            Log.info("[UploadService]", "Seed pump failed for " + session.targetPath + ": " + error.message);
+            session.abort(error);
+            throw error;
+        });
+    }
+
+    /** Transport-neutral disconnect: an aborted signal cancels the session (e.g. an FTP data socket). */
+    private watchSignal(signal: AbortSignal, session: IUploadSession, writer: Writable): void {
+        const onAbort = () => session.abort(new UploadAbortedError("Client aborted the transfer: " + session.targetPath));
+        if (signal.aborted) {
+            onAbort();
+            return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        writer.once("close", () => signal.removeEventListener("abort", onAbort));
+    }
+
     /**
      * The transports only pipe the request body into our writer. When the client goes away some of them
      * (webdav-server) neither end nor destroy that writer, so the disconnect is detected here and the
@@ -256,6 +317,72 @@ export default class UploadService {
     }
 }
 
+/**
+ * Forwards client writes to the session writer only after the seed pump has finished, so seeded
+ * existing content and client bytes can never interleave. Writes are serialized on a promise chain;
+ * backpressure is honored by not calling the write callback until the raw writer accepted the chunk.
+ * `final` waits for the chain and the seed, then ends the raw writer and waits for its finish.
+ */
+class SeedGateWriter extends Writable {
+    private chain: Promise<void>;
+
+    constructor(
+        private readonly raw: Writable,
+        seedPromise: Promise<void>,
+    ) {
+        super({ autoDestroy: true });
+        this.chain = seedPromise.then(() => undefined);
+        raw.once("error", (err) => {
+            if (!this.destroyed) {
+                this.destroy(err);
+            }
+        });
+    }
+
+    override _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+        this.chain = this.chain.then(async () => {
+            if (this.raw.destroyed) {
+                throw new Error("Upload writer closed while seeding");
+            }
+            if (!this.raw.write(chunk)) {
+                await new Promise<void>((resolve, reject) => {
+                    const cleanup = () => {
+                        this.raw.removeListener("drain", onDrain);
+                        this.raw.removeListener("error", onError);
+                        this.raw.removeListener("close", onClose);
+                    };
+                    const onDrain = () => { cleanup(); resolve(); };
+                    const onError = (err: Error) => { cleanup(); reject(err); };
+                    const onClose = () => { cleanup(); reject(new Error("Upload writer closed before drain")); };
+                    this.raw.once("drain", onDrain);
+                    this.raw.once("error", onError);
+                    this.raw.once("close", onClose);
+                });
+            }
+        });
+        this.chain.then(() => callback(), (err) => callback(err instanceof Error ? err : new Error(String(err))));
+    }
+
+    override _final(callback: (error?: Error | null) => void): void {
+        this.chain.then(async () => {
+            if (this.raw.destroyed || this.raw.writableEnded) {
+                return;
+            }
+            const finished = new Promise<void>((resolve, reject) => {
+                this.raw.once("finish", resolve);
+                this.raw.once("error", reject);
+            });
+            this.raw.end();
+            await finished;
+        }).then(() => callback(), (err) => callback(err instanceof Error ? err : new Error(String(err))));
+    }
+
+    override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+        this.raw.destroy(error ?? undefined);
+        callback(error);
+    }
+}
+
 /** Annotates an error with the HTTP status plain-HTTP transports should answer with. */
 function withHttpStatus(error: Error, status: number): Error {
     (error as Error & { statusCode?: number }).statusCode = status;
@@ -267,6 +394,9 @@ function withHttpStatus(error: Error, status: number): Error {
  * mid-upload is 404, one replaced by a newer upload is 409 and a stalled client is 408.
  */
 export function statusForError(error: Error): number {
+    if (error instanceof UploadLockedError) {
+        return 423;
+    }
     if (error instanceof UploadTargetDirectoryError) {
         return 409;
     }

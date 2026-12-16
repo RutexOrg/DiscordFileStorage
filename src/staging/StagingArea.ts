@@ -13,6 +13,7 @@ import {
     IUploadSession,
     StagingOptions,
     UploadAbortedError,
+    UploadLockedError,
 } from "./types.js";
 
 export interface IStartUploadArgs {
@@ -332,9 +333,11 @@ export default class StagingArea {
     /* ----------------------------------------------------------------------------------------- */
 
     /**
-     * Starts a staged upload for `targetPath`: supersedes any live upload of that path, creates the staged
-     * file and kicks off the provider flusher. The caller gets the session and must immediately attach the
-     * request body to `session.createWriter()`.
+     * Starts a staged upload for `targetPath`. The path has at most one live writer (the writer-lock):
+     * when a session is already running for exactly this path the start is rejected with
+     * {@link UploadLockedError} instead of aborting the running upload. The check runs inside the
+     * per-path serialization chain, so two concurrent starts cannot slip past each other. The caller
+     * gets the session and must immediately attach the request body to `session.createWriter()`.
      */
     public startUpload(args: IStartUploadArgs): Promise<StagedUpload> {
         return this.serialize(args.targetPath, async () => {
@@ -344,7 +347,7 @@ export default class StagingArea {
             if (!this.usable) {
                 throw new UploadAbortedError("Staging folder is not available");
             }
-            await this.supersede(args.targetPath);
+            this.assertNoLiveWriter(args.targetPath);
 
             const session = StagedUpload.create({
                 targetPath: args.targetPath,
@@ -388,7 +391,7 @@ export default class StagingArea {
             if (!this.ready || this.closed) {
                 throw new UploadAbortedError("Staging area is not accepting uploads");
             }
-            await this.supersede(args.targetPath);
+            this.assertNoLiveWriter(args.targetPath);
 
             const session = new DirectUpload(
                 {
@@ -419,7 +422,32 @@ export default class StagingArea {
         });
     }
 
-    /** Aborts the live upload of a path, if any. Returns whether something was aborted. */
+    /** Throws {@link UploadLockedError} when a live upload already owns `path` (the writer-lock). */
+    private assertNoLiveWriter(path: string): void {
+        const existing = this.slots.get(path);
+        if (existing && !existing.isTerminal) {
+            throw new UploadLockedError("Path already has a live upload: " + path);
+        }
+        if (existing) {
+            this.slots.delete(path);
+        }
+    }
+
+    /** Live sessions whose target is `prefix` itself or below it (the writer-locks guarding a tree). */
+    public liveInTree(prefix: string): IUploadSession[] {
+        return [...this.slots.values()].filter((session) => !session.isTerminal && isBelowOrEqual(session.targetPath, prefix));
+    }
+
+    /** True when any live upload target is `prefix` itself or below it. */
+    public hasLiveInTree(prefix: string): boolean {
+        return this.liveInTree(prefix).length > 0;
+    }
+
+    /**
+     * Explicitly cancels the live upload of a path (the one operation allowed to break the
+     * writer-lock from outside: client disconnect handling, DELETE of the path, shutdown).
+     * Returns whether something was abort­ed. Starting a new upload never calls this.
+     */
     public supersede(path: string): boolean {
         const existing = this.slots.get(path);
         if (!existing || existing.isTerminal) {

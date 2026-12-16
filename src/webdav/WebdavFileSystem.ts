@@ -7,13 +7,13 @@ import type { NextFunction, Request, Response } from "express";
 
 import mime from "mime-types";
 import path from "path";
-import { createVFile, IChunkInfo, IFile } from "../file/IFile";
 
 import DICloudApp from "../DICloudApp.js";
-import VolumeEx from "../file/VolumeEx.js";
+import DiFS from "../fs/DiFS.js";
+import { DiFSError } from "../fs/DiFSError.js";
+import { diFSContext } from "../fs/DiFSContext.js";
 import Log from "../Log.js";
-import { UploadAbortedError } from "../staging/types.js";
-import { CopyError } from "../copy/CopyService.js";
+import { UploadAbortedError, UploadLockedError } from "../staging/types.js";
 import { UploadTargetDirectoryError } from "../upload/UploadService.js";
 import { parseRangeHeader, sendHttpFile } from "../web/HttpEndpoint.js";
 
@@ -26,7 +26,7 @@ class VirtualDiscordFileSystemSerializer implements v2.FileSystemSerializer {
 
 export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     private client: DICloudApp;
-    private fs: VolumeEx;
+    private dfs: DiFS;
 
     private locks: Map<string, LocalLockManager> = new Map();
     private properties: Map<string, LocalPropertyManager> = new Map();
@@ -34,7 +34,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     constructor(client: DICloudApp) {
         super(new VirtualDiscordFileSystemSerializer());
         this.client = client;
-        this.fs = client.getFs();
+        this.dfs = client.getDiFS();
         // Upload publishing/rollback is shared with the HTTP endpoints (see UploadService); the only
         // WebDAV-local state a rollback must drop is this handler's locks and properties for the path.
         client.getUploads().onEntryRemoved = (filePath) => this.cleanupLocksAndProperties(new v2.Path(filePath));
@@ -82,10 +82,6 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     /* ----------------------------------------------------------------------------------------- */
     /* Upload pipeline (network -> disk -> provider)                                             */
     /* ----------------------------------------------------------------------------------------- */
-
-    private queueChunksForDeletion(chunks: IChunkInfo[]) {
-        this.client.getUploads().queueChunksForDeletion(chunks);
-    }
 
     /**
      * Lock tokens submitted with this request (the `If` and `Lock-Token` headers), each stored both as
@@ -167,6 +163,9 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
      * because its target was deleted is reported as 404 and one replaced by a newer upload as 409.
      */
     private mapWriteError(error: Error): Error {
+        if (error instanceof UploadLockedError) {
+            return Errors.Locked;
+        }
         if ((error as NodeJS.ErrnoException).code === "ENOSPC") {
             return Errors.InsufficientStorage;
         }
@@ -180,68 +179,43 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
     /* ----------------------------------------------------------------------------------------- */
 
     protected _size(path: v2.Path, ctx: v2.SizeInfo, callback: v2.ReturnCallback<number>): void {
-        // Log.info(".size", path.toString(), getContext(ctx));
-
-        const stat = this.fs.statSync(path.toString());
-
-        if (stat.isFile()) {
-            // While an upload is running the entry still holds the previous content. Report the size the file
-            // is going to have, so the client does not see an intermediate state.
-            const live = this.client.getStaging().getLive(path.toString());
-            if (live && live.visibleSize !== null) {
-                return callback(undefined, live.visibleSize);
-            }
-
-            const file = this.fs.getFile(path.toString());
-
-            // Plaintext size: the per-record encryption tags exist only on the server, and reporting
-            // them would make the client wait for metadata bytes that never arrive.
-            return callback(undefined, this.client.getProvider().plaintextSize(file));
-        }
-        return callback(undefined, this.fs.getTreeSizeRecursive(path.toString()));
+        // DiFS reports plaintext sizes, with a live upload's coming size while it runs.
+        return callback(undefined, this.dfs.stat(path.toString()).size);
     }
 
     protected _readDir(path: v2.Path, ctx: v2.ReadDirInfo, callback: v2.ReturnCallback<string[] | v2.Path[]>): void {
         Log.info(".readDir", path.toString(), getContext(ctx));
 
-        const stat = this.fs.statSync(path.toString());
-
-        if (stat.isDirectory()) {
-            return callback(undefined, this.fs.readdirSync(path.toString()) as string[]);
+        try {
+            return callback(undefined, this.dfs.list(path.toString()).map((entry) => entry.name));
+        } catch (err) {
+            if (err instanceof DiFSError && (err.code === "not-found" || err.code === "not-directory")) {
+                return callback(Errors.ResourceNotFound);
+            }
+            throw err;
         }
-
-        return callback(Errors.ResourceNotFound);
     }
 
     protected _type(path: v2.Path, ctx: v2.TypeInfo, callback: v2.ReturnCallback<v2.ResourceType>): void {
-        // Log.info(".type", path.toString(), getContext(ctx));
-
-        const stat = this.fs.statSync(path.toString());
-
-        if (stat.isFile()) {
+        const type = this.dfs.type(path.toString());
+        if (type === "file") {
             return callback(undefined, ResourceType.File);
-        } else if (stat.isDirectory()) {
+        }
+        if (type === "directory") {
             return callback(undefined, ResourceType.Directory);
         }
-
         return callback(undefined, ResourceType.NoResource);
     }
 
     protected _mimeType(path: v2.Path, ctx: v2.MimeTypeInfo, callback: v2.ReturnCallback<string>): void {
-        // Log.info(".mimeType", path.toString(), getContext(ctx));
-        const stat = this.fs.statSync(path.toString());
-
-        if (stat.isFile()) {
+        if (this.dfs.type(path.toString()) === "file") {
             return callback(undefined, this.getMimeType(path.toString()));
         }
-
         return callback(Errors.NoMimeTypeForAFolder);
     }
 
     protected _fastExistCheck(ctx: v2.RequestContext, path: v2.Path, callback: (exists: boolean) => void): void {
-        // Log.info(".fastExistCheck", path.toString(), getContext(ctx));
-
-        return callback(this.fs.existsSync(path.toString()));
+        return callback(this.dfs.exists(path.toString()));
     }
 
     _create(path: v2.Path, ctx: v2.CreateInfo, callback: v2.SimpleCallback): void {
@@ -251,15 +225,21 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
             return callback(Errors.Locked);
         }
 
-        if (ctx.type.isDirectory) {
-            this.fs.mkdirSync(path.toString(), { recursive: true });
+        try {
+            if (ctx.type.isDirectory) {
+                this.dfs.mkdir(path.toString(), diFSContext("webdav"));
+            }
+
+            if (ctx.type.isFile) {
+                this.dfs.createPlaceholder(path.toString(), undefined, diFSContext("webdav"));
+            }
+        } catch (err) {
+            if (err instanceof DiFSError && err.code === "locked") {
+                return callback(Errors.Locked);
+            }
+            return callback(err instanceof Error ? err : new Error(String(err)));
         }
 
-        if (ctx.type.isFile) {
-            this.fs.setFile(path.toString(), createVFile(path.fileName(), 0, this.client.shouldEncryptFiles()));
-        }
-
-        this.client.markForUpload();
         return callback();
     }
 
@@ -272,64 +252,31 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         try {
             const response = (ctx.context as unknown as { response?: ServerResponse }).response;
 
-            // While the provider flush is still running the complete file already sits in the staging folder:
-            // serve it from there instead of making the client wait for Discord. The staged file is only a
-            // prefix while the body is still arriving, so it is used once the upload is sealed — and only
-            // when the size `_size` reported (webdav-server already put it into Content-Length) is final.
-            const live = this.client.getStaging().getLive(filePath);
-            if (live) {
-                const complete = live.sealed || (live.declaredSize !== null && await live.waitUntilSealed());
-                if (complete && !live.isTerminal && live.hasLocalCopy && live.finalSize !== null && this.client.getStaging().getLive(filePath) === live) {
-                    if (response?.destroyed) {
-                        Log.info(".openReadStream", "Client is gone, not opening a stream: " + filePath);
-                        return callback(new Error("Client disconnected"));
-                    }
-                    if (!this.fs.pathExists(filePath) || !this.fs.statSync(filePath).isFile()) {
-                        return callback(Errors.ResourceNotFound);
-                    }
-                    try {
-                        const stream = await live.createCompleteReadStream!();
-                        // webdav-server pipes the stream into the response but does not destroy it when the
-                        // client goes away: close the local handle together with the response.
-                        response?.once("close", () => stream.destroy());
-                        Log.info(".openReadStream", "Serving the staged copy: " + filePath);
-                        return callback(undefined, stream);
-                    } catch (err) {
-                        // The commit won the race and removed the staged file: the provider has it by now.
-                        Log.info(".openReadStream", "Staged copy is gone, falling back to the provider: " + filePath);
-                    }
-                }
-            }
-
-            // Otherwise (no live upload, or it ended before the copy was complete) wait for the upload to
-            // settle instead of serving half of a file. Downloads themselves stay direct (see DownloadStaging).
-            await this.client.getStaging().whenSettled(filePath);
-            await this.client.getDownloadStaging().whenSettled(filePath);
+            // DiFS picks one coherent generation: the sealed staged copy while its upload is still
+            // flushing, otherwise the committed file under a chunk lease. webdav-server already put
+            // the size `_size` reported into Content-Length, and DiFS's size agrees with it.
+            const handle = await this.dfs.openRead(filePath, { context: diFSContext("webdav") });
 
             if (response?.destroyed) {
                 Log.info(".openReadStream", "Client is gone, not opening a stream: " + filePath);
+                handle.close();
                 return callback(new Error("Client disconnected"));
             }
 
-            if (!this.fs.pathExists(filePath)) {
-                return callback(Errors.ResourceNotFound);
-            }
-            const stat = this.fs.statSync(filePath);
-            if (!stat.isFile()) {
-                return callback(Errors.ResourceNotFound);
-            }
-
-            const file = this.fs.getFile(filePath);
-            if (file.size == 0 || file.chunks.length == 0) {
-                Log.info(".openReadStream", "File has no chunks: " + filePath);
-                return callback(undefined, Readable.from([]));
-            }
-
-            Log.info(".openReadStream, creating read stream: ", file);
-            const readStream = await this.client.createReadStream(file);
-            // Log.info(".openReadStream", "Stream opened: " + filePath);
-            return callback(undefined, readStream);
+            // webdav-server pipes the stream into the response but does not destroy it when the
+            // client goes away: close the read handle together with the response.
+            response?.once("close", () => handle.close());
+            return callback(undefined, handle.stream);
         } catch (err) {
+            if (err instanceof DiFSError) {
+                if (err.code === "not-found" || err.code === "is-directory") {
+                    return callback(Errors.ResourceNotFound);
+                }
+                if (err.code === "aborted") {
+                    // The upload this read waited on was cancelled: the generation changed under us.
+                    return callback(Errors.ResourceAlreadyExists);
+                }
+            }
             Log.error(".openReadStream", "Failed to open read stream for " + filePath, err);
             return callback(err instanceof Error ? err : new Error(String(err)));
         }
@@ -355,16 +302,23 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
 
         try {
             const request = (ctx.context as unknown as { request?: IncomingMessage }).request;
-            const { writer } = await this.client.getUploads().startUpload({
+            const { writer } = await this.dfs.beginWrite({
                 targetPath: filePath,
                 declaredSize,
                 request,
                 // `_create` already made the placeholder for a mustCreate PUT: a failed upload owns it.
                 entryCreatedHint: mode === "mustCreate",
                 mapError: (error: Error) => this.mapWriteError(error),
+                context: diFSContext("webdav"),
             });
             return callback(undefined, writer);
         } catch (err) {
+            if (err instanceof DiFSError && err.code === "locked") {
+                return callback(Errors.Locked);
+            }
+            if (err instanceof DiFSError && err.code === "is-directory") {
+                return callback(Errors.InvalidOperation);
+            }
             if (err instanceof UploadTargetDirectoryError) {
                 return callback(Errors.InvalidOperation);
             }
@@ -381,41 +335,28 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
             return callback(Errors.Forbidden);
         }
 
-        const stat = this.fs.statSync(path.toString());
-        const filesToDelete: string[] = [];
-
-        if (stat.isFile()) {
-            filesToDelete.push(path.toString());
-        }
-
-        if (stat.isDirectory()) {
-            filesToDelete.push(...this.fs.getPathsRecursive(path.toString()));
-        }
+        const targetType = this.dfs.type(path.toString());
+        const filesToDelete = targetType === "missing" ? [] : this.dfs.pathsInTree(path.toString());
 
         if (this.anyLockBlocked([path.toString(), ...filesToDelete], ctx)) {
             return callback(Errors.Locked);
         }
 
-        for (const fileToDelete of filesToDelete) {
-            for (const chunk of this.fs.getFile(fileToDelete).chunks) {
-                this.client.getProvider().addToDeletionQueue([{
-                    channel: this.client.getFilesChannel().id,
-                    message: chunk.id
-                }]);
+        try {
+            // DiFS deletes the tree, queues the chunks and cancels any live uploads inside it, so
+            // nothing deleted can come back to life.
+            this.dfs.deleteTree(path.toString(), { recursive: true, context: diFSContext("webdav") });
+        } catch (err) {
+            if (err instanceof DiFSError && err.code === "locked") {
+                return callback(Errors.Locked);
             }
+            return callback(err instanceof Error ? err : new Error(String(err)));
         }
-
-        this.fs.rmSync(path.toString(), { recursive: true });
-        this.client.markForUpload();
-
-        // Uploads of the deleted file (or of anything below the deleted folder) must not come back to life.
-        this.client.getStaging().abortTree(path.toString(), new UploadAbortedError("Deleted while uploading: " + path.toString(), "removed"));
 
         for (const fileToDelete of filesToDelete) {
             this.cleanupLocksAndProperties(new v2.Path(fileToDelete));
         }
         this.cleanupLocksAndProperties(path);
-
 
         return callback();
     }
@@ -442,7 +383,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         const depth = depthHeader === "0" ? 0 : depthHeader === "1" ? 1 : depthHeader === undefined ? (ctx.depth ?? -1) : -1;
 
         try {
-            const started = await this.client.getCopies().startCopy({ from, to, overwrite: ctx.overwrite, depth });
+            const started = await this.dfs.copy(from, to, { overwrite: ctx.overwrite, depth, context: diFSContext("webdav") });
             // Dead properties follow the copy root, as they did when the copy finished synchronously.
             const oldProps = this.properties.get(from);
             if (oldProps) {
@@ -453,8 +394,14 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
             // The boolean is the library's "destination existed and was overwritten" flag (204 vs 201).
             return callback(undefined, started.overwritten);
         } catch (err) {
-            if (err instanceof CopyError) {
+            if (err instanceof DiFSError) {
                 Log.info(".copy", err.message);
+                if (err.code === "locked") {
+                    return callback(Errors.Locked);
+                }
+                if (err.code === "not-found") {
+                    return callback(Errors.ResourceNotFound);
+                }
                 return callback(Errors.Forbidden);
             }
             Log.error(".copy", "Failed to start copy " + from + " -> " + to, err);
@@ -468,43 +415,25 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         Log.info(".move", from, to, getContext(ctx));
 
         {
-            const srcPaths = this.fs.existsSync(from) && this.fs.statSync(from).isDirectory()
-                ? [from, ...this.fs.getPathsRecursive(from)]
+            const srcPaths = this.dfs.type(from) === "directory"
+                ? [from, ...this.dfs.pathsInTree(from)]
                 : [from];
             if (this.anyLockBlocked([...srcPaths, to], ctx)) {
                 return callback(Errors.Locked);
             }
         }
 
-        if (ctx.overwrite) {
-            // Uploads of the file being replaced must stop before anything is removed, otherwise one of them
-            // could commit afterwards and bring the old content back.
-            this.client.getStaging().abortTree(to, new UploadAbortedError("Replaced by a move from " + from, "superseded"));
-        }
-
-        const sourceExists = this.fs.existsSync(from);
-        const targetExists = this.fs.existsSync(to);
-
-        if (!sourceExists || (targetExists && !ctx.overwrite)) {
+        // DiFS cancels the replaced destination's uploads, retargets the source's live uploads to
+        // the new path and queues the replaced content's chunks — the move cannot resurrect either.
+        let overwritten = false;
+        try {
+            ({ overwritten } = this.dfs.move(from, to, { overwrite: ctx.overwrite, context: diFSContext("webdav") }));
+        } catch (err) {
+            if (err instanceof DiFSError && err.code === "locked") {
+                return callback(Errors.Locked);
+            }
             return callback(Errors.InvalidOperation);
         }
-
-
-        if(ctx.overwrite && targetExists){
-            // The replaced content (file or whole tree) is not referenced anymore: delete its chunks as well.
-            const replaced = this.fs.statSync(to).isFile() ? [to] : this.fs.getPathsRecursive(to);
-            for (const replacedPath of replaced) {
-                this.queueChunksForDeletion(this.fs.getFile(replacedPath).chunks);
-            }
-            this.fs.rmSync(to, { recursive: true });
-        }
-
-        // Uploads still running for the source (or for anything below it) follow the file to its new path,
-        // so the commit lands on the file the user sees.
-        this.client.getStaging().retargetTree(from, to);
-
-        this.fs.renameSync(from, to);
-        this.client.markForUpload();
 
         this.locks.set(to, new LocalLockManager());
         const oldProps = this.properties.get(from);
@@ -514,7 +443,7 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         this.cleanupLocksAndProperties(pathFrom);
 
         // The boolean is the library's "destination existed and was overwritten" flag (204 vs 201).
-        return callback(undefined, targetExists);
+        return callback(undefined, overwritten);
     }
 
     _rename(pathFrom: v2.Path, newName: string, ctx: v2.RenameInfo, callback: v2.ReturnCallback<boolean>): void {
@@ -523,16 +452,24 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         const oldPath = pathFrom.toString();
         const newPath = pathFrom.parentName() + "/" + newName;
 
-        if (!this.fs.existsSync(oldPath)) {
-            return callback(Errors.ResourceNotFound);
-        }
-
-        if (this.fs.existsSync(newPath)) {
-            return callback(Errors.ResourceAlreadyExists);
-        }
-
         if (this.lockBlock(oldPath, ctx) || this.lockBlock(newPath, ctx)) {
             return callback(Errors.Locked);
+        }
+
+        try {
+            // An upload still running for this path keeps going under the new name (DiFS retargets it).
+            this.dfs.move(oldPath, newPath, { overwrite: false, context: diFSContext("webdav") });
+        } catch (err) {
+            if (err instanceof DiFSError && err.code === "not-found") {
+                return callback(Errors.ResourceNotFound);
+            }
+            if (err instanceof DiFSError && err.code === "exists") {
+                return callback(Errors.ResourceAlreadyExists);
+            }
+            if (err instanceof DiFSError && err.code === "locked") {
+                return callback(Errors.Locked);
+            }
+            return callback(err instanceof Error ? err : new Error(String(err)));
         }
 
         this.locks.set(newPath, new LocalLockManager());
@@ -542,60 +479,29 @@ export default class DiscordWebdavFilesystemHandler extends v2.FileSystem {
         }
         this.cleanupLocksAndProperties(pathFrom);
 
-        // An upload that is still running for this path keeps going under the new name.
-        this.client.getStaging().retargetTree(oldPath, newPath);
-
-        this.fs.renameSync(oldPath, newPath);
-        this.client.markForUpload();
-
         callback(undefined, true);
     }
 
     protected _lastModifiedDate(path: v2.Path, ctx: v2.LastModifiedDateInfo, callback: v2.ReturnCallback<number>): void {
-        // Log.info(".lastModifiedDate", path.toString(), getContext(ctx));
-
-        if (this.fs.statSync(path.toString()).isDirectory()) {
+        if (this.dfs.type(path.toString()) === "directory") {
             return callback(undefined, new Date().getTime());
         }
-
-        const live = this.client.getStaging().getLive(path.toString());
-        if (live) {
-            return callback(undefined, live.createdAt);
-        }
-
-        const file = this.fs.getFile(path.toString());
-        return callback(undefined, file.modified.getTime());
+        // DiFS reports the live upload's start while writing, else the entry's modification time.
+        return callback(undefined, this.dfs.stat(path.toString()).modified);
     }
 
     protected _creationDate(path: v2.Path, ctx: v2.CreationDateInfo, callback: v2.ReturnCallback<number>): void {
-        // Log.info(".creationDate", path.toString(), getContext(ctx));
-
-        if (this.fs.statSync(path.toString()).isDirectory()) {
+        if (this.dfs.type(path.toString()) === "directory") {
             return callback(undefined, new Date().getTime());
         }
-
-        const file = this.fs.getFile(path.toString());
-        return callback(undefined, file.created.getTime());
+        return callback(undefined, this.dfs.stat(path.toString()).created);
     }
 
 
     protected _etag(path: v2.Path, ctx: v2.ETagInfo, callback: v2.ReturnCallback<string>): void {
-        // Log.info(".etag", path.toString());
-
-        const stat = this.fs.statSync(path.toString());
-
-        if (stat.isDirectory()) {
-            return callback(undefined, "0");
-        }
-
-        // While an upload is running the content is about to change: a unique tag per upload forces clients
-        // to refetch instead of trusting a cached copy of the previous content.
-        const live = this.client.getStaging().getLive(path.toString());
-        if (live) {
-            return callback(undefined, "upload-" + live.id);
-        }
-
-        return callback(undefined, this.fs.getFile(path.toString()).modified.getTime().toString());
+        // While an upload is running the content is about to change: DiFS's per-upload tag forces
+        // clients to refetch instead of trusting a cached copy of the previous content.
+        return callback(undefined, this.dfs.stat(path.toString()).etag);
     }
 
 }
@@ -659,11 +565,11 @@ export function createWebDavPreconditionsMiddleware(app: DICloudApp) {
             next();
             return;
         }
-        const fs = app.getFs();
+        const dfs = app.getDiFS();
 
         if (req.method === "OPTIONS") {
-            const kind = !fs.pathExists(filePath) ? "missing"
-                : fs.statSync(filePath).isDirectory() ? "dir" : "file";
+            const kind = dfs.type(filePath) === "missing" ? "missing"
+                : dfs.type(filePath) === "directory" ? "dir" : "file";
             const allow = kind === "file"
                 ? "OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, PROPFIND, PROPPATCH, LOCK, UNLOCK"
                 : kind === "dir"
@@ -680,16 +586,15 @@ export function createWebDavPreconditionsMiddleware(app: DICloudApp) {
             next();
             return;
         }
-        if (!fs.pathExists(filePath) || !fs.statSync(filePath).isFile()) {
+        if (dfs.type(filePath) !== "file") {
             next();
             return;
         }
 
-        const file = fs.getFile(filePath);
-        const live = app.getStaging().getLive(filePath);
-        const etagHeader = `"${live ? `upload-${live.id}` : String(new Date(file.modified).getTime())}"`;
-        const modifiedSec = Math.floor((live ? live.createdAt : new Date(file.modified).getTime()) / 1000);
-        const size = live?.visibleSize ?? app.getProvider().plaintextSize(file);
+        const stat = dfs.stat(filePath);
+        const etagHeader = `"${stat.etag}"`;
+        const modifiedSec = Math.floor(stat.modified / 1000);
+        const size = stat.size;
         res.setHeader("ETag", etagHeader);
 
         const headers = req.headers;

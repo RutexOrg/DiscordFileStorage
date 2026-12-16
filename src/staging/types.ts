@@ -70,6 +70,21 @@ export type UploadAbortKind =
     | "removed" // the target was deleted while the client was sending
     | "superseded"; // the target received a newer upload or was overwritten by another operation
 
+/**
+ * A second writer tried to start on a path that already has a live upload. The live session is the
+ * exclusive writer of its path (the writer-lock): the newcomer is rejected, never queued and never
+ * allowed to abort the running upload. Only an explicit cancel (client gone, idle timeout, DELETE
+ * of the path, shutdown) ends a session early.
+ */
+export class UploadLockedError extends Error {
+    public readonly code = "UPLOAD_LOCKED";
+
+    constructor(message: string) {
+        super(message);
+        this.name = "UploadLockedError";
+    }
+}
+
 export class UploadAbortedError extends Error {
     public readonly code = "UPLOAD_ABORTED";
 

@@ -437,6 +437,7 @@ export interface TestApp {
     baseUrl: string;
     stagingDirectory: string;
     snapshotDirectory: string;
+    indexLockDirectory: string;
 }
 
 export const DEFAULT_BOOT_PARAMS: Omit<IBootParams, "discordClient" | "stagingDirectory"> = {
@@ -466,6 +467,7 @@ export async function startTestApp(
     const handle = createFakeDiscordClient(discordOptions);
     const stagingDirectory = tempDir("dicloud-app-test-");
     const snapshotDirectory = overrides.snapshotDirectory ?? tempDir("dicloud-snapshot-test-");
+    const indexLockDirectory = overrides.indexLockDirectory ?? tempDir("dicloud-indexlock-test-");
     const app = await bootWithClient(handle.client, {
         ...DEFAULT_BOOT_PARAMS,
         ...overrides,
@@ -473,6 +475,7 @@ export async function startTestApp(
         stagingDirectory: stagingOverrides.directory ?? stagingDirectory,
         stagingFallbackDirectories: stagingOverrides.fallbackDirectories ?? overrides.stagingFallbackDirectories ?? [],
         snapshotDirectory,
+        indexLockDirectory,
         // Short retry delays: the tests should not wait seconds for what production tolerates.
         stagingFlushRetryDelayMs: stagingOverrides.flushRetryDelayMs ?? 20,
         uploadIdleTimeoutMs: stagingOverrides.idleTimeoutMs,
@@ -480,7 +483,7 @@ export async function startTestApp(
     if (!app.getHttpPort()) {
         throw new Error("Test server did not start listening");
     }
-    return { app, discord: handle.discord, baseUrl: "http://127.0.0.1:" + app.getHttpPort(), stagingDirectory, snapshotDirectory };
+    return { app, discord: handle.discord, baseUrl: "http://127.0.0.1:" + app.getHttpPort(), stagingDirectory, snapshotDirectory, indexLockDirectory };
 }
 
 /**
@@ -520,6 +523,7 @@ export async function withApp<T>(
         await handle.discord.stop();
         fs.rmSync(handle.stagingDirectory, { recursive: true, force: true });
         fs.rmSync(handle.snapshotDirectory, { recursive: true, force: true });
+        fs.rmSync(handle.indexLockDirectory, { recursive: true, force: true });
     }
 }
 

@@ -203,7 +203,7 @@ test("staging disabled: the body goes straight to the provider and still commits
     }, {}, { folders: ["/direct"], staging: { enabled: false } });
 });
 
-test("staging disabled: a newer upload of the same path still supersedes the older one", async () => {
+test("staging disabled: a second upload of a path with a live writer is rejected (writer-lock), the first one wins", async () => {
     await withApp(async (t) => {
         const first = makeData(3 * MiB, 22);
         const second = makeData(400 * KiB, 23);
@@ -211,13 +211,14 @@ test("staging disabled: a newer upload of the same path still supersedes the old
         const older = putSlowly(t.baseUrl, "/direct2/a.bin", first, { chunkSize: 64 * KiB, delayMs: 2 });
         await waitFor(() => (t.app.getStaging().getLive("/direct2/a.bin")?.committedBytes ?? 0) >= 256 * KiB, 5000, "the direct upload to be in progress");
 
+        // The live session owns the path: the newcomer is turned away, the running upload is untouched.
         const newer = await put(t.baseUrl, "/direct2/a.bin", second);
-        assert.ok(newer.status === 200 || newer.status === 201, "the newer upload wins, got " + newer.status);
-        assert.is(putStatus(await older), 409, "the superseded upload is rejected");
+        assert.is(newer.status, 423, "the second writer is rejected while the first is live");
 
+        assert.is(putStatus(await older), 201, "the first upload completes normally");
         assert.is(await settle(t.app, "/direct2/a.bin"), "committed");
         const downloaded = await get(t.baseUrl, "/direct2/a.bin");
-        assert.ok(downloaded.body.equals(second), "the content of the newer upload");
+        assert.ok(downloaded.body.equals(first), "the content of the first upload");
         assert.equal(filesChannelMessages(t.discord).length, 1, "only the chunks of the winning upload");
     }, {}, { folders: ["/direct2"], staging: { enabled: false } });
 });
@@ -298,7 +299,7 @@ test("DELETE of an upload Discord is still receiving discards the commit and the
     }, {}, { folders: ["/del"] });
 });
 
-test("two uploads of the same path: the newer one wins, the older one is answered with 409", async () => {
+test("two uploads of the same path: the second is rejected with 423 while the first is live (writer-lock)", async () => {
     await withApp(async (t) => {
         const release = t.discord.holdSends();
         const first = makeData(3 * MiB, 6);
@@ -308,18 +309,18 @@ test("two uploads of the same path: the newer one wins, the older one is answere
         await waitFor(() => (t.app.getStaging().getLive("/dup/a.bin")?.committedBytes ?? 0) >= 256 * KiB, 5000, "the first upload to be in progress");
 
         const newer = await put(t.baseUrl, "/dup/a.bin", second);
-        assert.ok(newer.status === 200 || newer.status === 201, "200: the entry already existed, got " + newer.status);
+        assert.is(newer.status, 423, "the second writer is rejected, got " + newer.status);
 
-        assert.is(putStatus(await older), 409);
+        assert.is(putStatus(await older), 201, "the first upload is not disturbed");
         release();
 
         assert.is(await settle(t.app, "/dup/a.bin"), "committed");
         await expectStagingEmpty(t.stagingDirectory);
         const downloaded = await get(t.baseUrl, "/dup/a.bin");
         assert.is(downloaded.status, 200);
-        assert.ok(downloaded.body.equals(second), "the content of the newer upload");
+        assert.ok(downloaded.body.equals(first), "the content of the first upload");
         assert.equal(filesChannelMessages(t.discord).length, 1, "only the chunks of the winning upload");
-        assert.is(t.discord.storedBytes("files"), second.length);
+        assert.is(t.discord.storedBytes("files"), first.length);
     }, {}, { folders: ["/dup"] });
 });
 
@@ -689,6 +690,9 @@ test("spec: COPY and MOVE semantics (Overwrite F -> 412, T replaces, missing -> 
         const created = await copy("/c/a.txt", "/c/copy.txt");
         assert.is(created.status, 201, "COPY to a new destination is 201 Created (RFC 4918 §10.5.1)");
         assert.ok((await get(t.baseUrl, "/c/copy.txt")).body.equals(a));
+        // The staged copy is readable before its flush lands, but the copy session still owns the
+        // path (writer-lock) until it commits — the overwrite attempts below wait for that.
+        assert.is(await settle(t.app, "/c/copy.txt"), "committed");
 
         // Overwrite: F refuses and leaves the destination untouched; T replaces it (old chunks deleted).
         assert.is((await copy("/c/b.txt", "/c/copy.txt", "F")).status, 412, "COPY with Overwrite:F onto an existing target");

@@ -4,9 +4,8 @@ import path from "path";
 import { Readable } from "stream";
 
 import DICloudApp from "../DICloudApp.js";
-import { createVFile } from "../file/IFile.js";
-import { UploadAbortedError } from "../staging/types.js";
-import { CopyError } from "../copy/CopyService.js";
+import { DiFSError, httpStatusForDiFSError } from "../fs/DiFSError.js";
+import { diFSContext } from "../fs/DiFSContext.js";
 import {
     escapeHtml,
     handleHttpUpload,
@@ -46,28 +45,20 @@ export function registerWebPanel(
             res.status(400).json({ error: "Invalid path" });
             return;
         }
-        if (!app.getFs().existsSync(requestedPath)) {
+        const dfs = app.getDiFS();
+        if (dfs.type(requestedPath) === "missing") {
             res.status(404).json({ error: "Not found" });
             return;
         }
-        const files = app.getFs().getFilesAndFolders(requestedPath);
+        // DiFS.list already reports a live upload's coming size instead of its placeholder's zero.
+        const files = dfs.list(requestedPath);
         const parentPath = requestedPath.split("/").slice(0, -1).join("/") || "/";
-        let folderSize = 0;
-        try { folderSize = (app.getFs() as any).getTreeSizeRecursive(requestedPath); } catch (e) {}
+        const folderSize = dfs.type(requestedPath) === "directory" ? dfs.stat(requestedPath).size : 0;
         res.json({
             path: requestedPath,
             parent: parentPath,
             size: folderSize,
-            files: files.map((f) => {
-                let size = f.size;
-                if (f.file) {
-                    // An upload still being flushed has a size-0 placeholder entry: show the size the
-                    // file is going to have, like the WebDAV listing does.
-                    const full = (requestedPath === "/" ? "" : requestedPath) + "/" + f.name;
-                    size = app.getStaging().getLive(full)?.visibleSize ?? size;
-                }
-                return { name: f.name, file: !!f.file, size, created: f.created, modified: f.modified };
-            }),
+            files: files.map((f) => ({ name: f.name, file: !!f.file, size: f.size, created: f.created, modified: f.modified })),
         });
     });
 
@@ -102,7 +93,7 @@ export function registerWebPanel(
                 res.status(400).json({ error: "Missing or invalid from/to path" });
                 return;
             }
-            const overwritten = movePanelEntry(app, from, to, parseOverwrite(req.query.overwrite));
+            const { overwritten } = app.getDiFS().move(from, to, { overwrite: parseOverwrite(req.query.overwrite), context: diFSContext("panel") });
             res.status(200).json({ from, to, overwritten, moved: true });
         } catch (err) {
             sendPanelOperationError(res, err);
@@ -119,7 +110,7 @@ export function registerWebPanel(
                 res.status(400).json({ error: "Missing or invalid from/to path" });
                 return;
             }
-            const overwritten = await copyPanelEntry(app, from, to, parseOverwrite(req.query.overwrite));
+            const { overwritten } = await app.getDiFS().copy(from, to, { overwrite: parseOverwrite(req.query.overwrite), context: diFSContext("panel") });
             res.status(200).json({ from, to, overwritten, copied: true });
         } catch (err) {
             sendPanelOperationError(res, err);
@@ -138,7 +129,7 @@ export function registerWebPanel(
                 res.status(403).json({ error: "The root folder cannot be deleted" });
                 return;
             }
-            deletePanelEntry(app, target);
+            app.getDiFS().deleteTree(target, { recursive: true, context: diFSContext("panel") });
             res.status(200).json({ path: target, deleted: true });
         } catch (err) {
             sendPanelOperationError(res, err);
@@ -160,15 +151,17 @@ export function registerWebPanel(
             }
             const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { paths?: unknown };
             const requested = Array.isArray(parsed.paths) ? parsed.paths : [];
+            const dfs = app.getDiFS();
             const results = requested.slice(0, 1000).map((value) => {
                 const p = normalizeVirtualPath(String(value ?? "")) ?? "";
-                if (!p || !app.getFs().existsSync(p)) {
+                const type = p ? dfs.type(p) : "missing";
+                if (!p || type === "missing") {
                     return { path: p, exists: false, isFile: false, size: null as number | null };
                 }
-                const isFile = app.getFs().statSync(p).isFile();
+                const isFile = type === "file";
                 let size: number | null = null;
                 if (isFile) {
-                    try { size = app.getStaging().getLive(p)?.visibleSize ?? app.getFs().getFile(p).size; } catch (e) { size = null; }
+                    try { size = dfs.stat(p).size; } catch (e) { size = null; }
                 }
                 return { path: p, exists: true, isFile, size };
             });
@@ -237,13 +230,14 @@ export function registerWebPanel(
         // a folder cannot coexist with the file anyway). This was the browser 404 on /logs.zip
         // while the same file downloaded fine from the /http mount. Note the check is on the
         // FULL path including .zip, not on the stripped folder path.
+        const dfs = app.getDiFS();
         const fullPath = safeRequestPath(req.path);
-        if (fullPath && app.getFs().existsSync(fullPath) && app.getFs().statSync(fullPath).isFile()) {
+        if (fullPath && dfs.type(fullPath) === "file") {
             next();
             return;
         }
 
-        if (!app.getFs().existsSync(requestedPath)) {
+        if (dfs.type(requestedPath) === "missing") {
             res.status(404).send("Not found");
             return;
         }
@@ -261,15 +255,15 @@ export function registerWebPanel(
         res.setHeader("Content-Type", "application/zip");
         zip.pipe(res);
 
-        const files = app.getFs().getFilesWithPathRecursive(requestedPath);
-        const entries = Object.entries(files).map(([filePath, file]) => ({
+        const entries = dfs.listRecursiveFiles(requestedPath).map(({ path: filePath, file }) => ({
             name: filePath.replace(requestedPath, ""),
+            path: filePath,
             file,
         }));
         // Total uncompressed size of everything in the archive, so the panel's ZIP progress can
         // show downloaded bytes out of the total of all files instead of a bare byte count.
         const totalUncompressed = entries.reduce((sum, entry) => {
-            try { return sum + app.getProvider().plaintextSize(entry.file); } catch (e) { return sum + (entry.file.size || 0); }
+            try { return sum + dfs.stat(entry.path).size; } catch (e) { return sum + (entry.file.size || 0); }
         }, 0);
         if (totalUncompressed > 0) {
             res.setHeader("X-Uncompressed-Size", String(totalUncompressed));
@@ -332,9 +326,15 @@ export function registerWebPanel(
             while (nextToOpen < entries.length || consumed < nextToOpen) {
                 while (nextToOpen < entries.length && nextToOpen - consumed < concurrency && !zipFailed) {
                     const entry = entries[nextToOpen++];
-                    const stream = await app.getProvider().createReadStream(entry.file);
+                    // Pinned snapshot read: deleting/overwriting the path while the ZIP builds
+                    // cannot pull chunks away from this entry.
+                    const handle = await dfs.openReadSnapshot(entry.file);
+                    const stream = handle.stream;
                     activeStreams.add(stream);
-                    stream.once("close", () => activeStreams.delete(stream));
+                    stream.once("close", () => {
+                        activeStreams.delete(stream);
+                        handle.close();
+                    });
                     if (zipJob) {
                         stream.on("data", (chunk: Buffer) => { zipJob.doneBytes += chunk.length; });
                     }
@@ -379,13 +379,13 @@ export function registerWebPanel(
         }
         LogSafe("Requested path:", requestedPath);
 
-        if (!app.getFs().existsSync(requestedPath)) {
+        if (app.getDiFS().type(requestedPath) === "missing") {
             res.status(404).send("Not found");
             return;
         }
 
         try {
-            if (app.getFs().statSync(requestedPath).isFile()) {
+            if (app.getDiFS().type(requestedPath) === "file") {
                 await sendHttpFile(app, req, res, requestedPath);
                 return;
             }
@@ -418,82 +418,12 @@ function sendPanelOperationError(res: express.Response, err: unknown): void {
         res.status(err.status).json({ error: err.message });
         return;
     }
+    if (err instanceof DiFSError) {
+        res.status(httpStatusForDiFSError(err)).json({ error: err.message });
+        return;
+    }
     LogSafe("Panel operation failed:", err);
     res.status(500).json({ error: err instanceof Error ? err.message : "Operation failed" });
-}
-
-/**
- * Removes a file or a whole folder tree the same way the WebDAV DELETE handler does: the provider
- * chunks of every removed file are queued for deletion, live uploads below the target are aborted so
- * they cannot resurrect it, and the metadata is marked dirty.
- */
-function deletePanelEntry(app: DICloudApp, target: string): void {
-    const fs = app.getFs();
-    if (!fs.existsSync(target)) {
-        throw new PanelOperationError(404, "Not found: " + target);
-    }
-    const files = fs.statSync(target).isFile() ? [target] : fs.getPathsRecursive(target);
-    for (const file of files) {
-        app.getUploads().queueChunksForDeletion(fs.getFile(file).chunks);
-    }
-    fs.rmSync(target, { recursive: true });
-    app.markForUpload();
-    app.getStaging().abortTree(target, new UploadAbortedError("Deleted from web panel: " + target, "removed"));
-}
-
-/** Validates a move/copy pair and reports whether the destination already exists (and may be overwritten). */
-function checkPanelMoveCopy(app: DICloudApp, from: string, to: string, overwrite: boolean): boolean {
-    const fs = app.getFs();
-    if (from === "/" || to === "/") {
-        throw new PanelOperationError(400, "The root folder cannot be moved or copied onto");
-    }
-    if (from === to) {
-        throw new PanelOperationError(400, "Source and destination are the same: " + from);
-    }
-    if (!fs.existsSync(from)) {
-        throw new PanelOperationError(404, "Not found: " + from);
-    }
-    if (fs.statSync(from).isDirectory() && (to === from || to.startsWith(from + "/"))) {
-        throw new PanelOperationError(400, "A folder cannot be moved or copied into itself");
-    }
-    const destinationExists = fs.existsSync(to);
-    if (destinationExists && !overwrite) {
-        throw new PanelOperationError(409, "Destination already exists: " + to);
-    }
-    return destinationExists;
-}
-
-function movePanelEntry(app: DICloudApp, from: string, to: string, overwrite: boolean): boolean {
-    const fs = app.getFs();
-    const overwritten = checkPanelMoveCopy(app, from, to, overwrite);
-    if (overwritten) {
-        deletePanelEntry(app, to);
-    }
-    // An upload still being flushed for the source follows it to the new path (same as WebDAV MOVE).
-    app.getStaging().retargetTree(from, to);
-    fs.mkdirSync(path.posix.dirname(to), { recursive: true });
-    fs.renameSync(from, to);
-    app.markForUpload();
-    return overwritten;
-}
-
-/**
- * Panel copy, delegated to the same CopyService as WebDAV COPY: the source is snapshotted and its chunks
- * pinned, a staged upload session is started at the destination, and the bytes are pumped in the
- * background. The answer already arrives once the copy is staged (the destination shows the copied size
- * and serves the staged bytes), so the panel never waits for the provider.
- */
-async function copyPanelEntry(app: DICloudApp, from: string, to: string, overwrite: boolean): Promise<boolean> {
-    try {
-        const started = await app.getCopies().startCopy({ from, to, overwrite });
-        return started.overwritten;
-    } catch (err) {
-        if (err instanceof CopyError) {
-            throw new PanelOperationError(err.status, err.message);
-        }
-        LogSafe("Panel copy failed:", from, "->", to, err);
-        throw new PanelOperationError(500, "Copy failed: " + from + " -> " + to);
-    }
 }
 
 function LogSafe(...args: unknown[]): void {

@@ -39,14 +39,13 @@ export interface IOrphanScan {
  * This function only reports. The caller decides whether to delete anything.
  */
 export async function scanOrphanedAttachments(app: DICloudApp): Promise<IOrphanScan> {
-    const fs = app.getFs();
-    if (!fs) {
+    if (!app.getMetadataStore().isLoaded()) {
         throw new Error("The file index is not loaded");
     }
 
-    const files = fs.getFilesWithPathRecursive("/");
+    const fileEntries = app.getDiFS().listRecursiveFiles("/");
     const referencedChunks = new Set<string>();
-    for (const file of Object.values(files)) {
+    for (const { file } of fileEntries) {
         for (const chunk of file.chunks) {
             referencedChunks.add(chunk.id);
         }
@@ -56,7 +55,7 @@ export async function scanOrphanedAttachments(app: DICloudApp): Promise<IOrphanS
     if (!channel) {
         Log.warn("[clean] Files channel is missing, no attachments to scan");
         return {
-            files: Object.keys(files).length,
+            files: fileEntries.length,
             chunks: referencedChunks.size,
             messages: 0,
             attachments: 0,
@@ -67,7 +66,7 @@ export async function scanOrphanedAttachments(app: DICloudApp): Promise<IOrphanS
     }
 
     Log.info(
-        "[clean] File index: " + Object.keys(files).length + " files, " +
+        "[clean] File index: " + fileEntries.length + " files, " +
         referencedChunks.size + " referenced chunk messages",
     );
 
@@ -113,7 +112,7 @@ export async function scanOrphanedAttachments(app: DICloudApp): Promise<IOrphanS
     }
 
     return {
-        files: Object.keys(files).length,
+        files: fileEntries.length,
         chunks: referencedChunks.size,
         messages: messages.length,
         attachments: attachmentCount,

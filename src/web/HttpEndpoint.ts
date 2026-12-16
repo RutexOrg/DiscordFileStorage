@@ -4,8 +4,9 @@ import { Readable } from "stream";
 import mime from "mime-types";
 
 import DICloudApp from "../DICloudApp.js";
-import type { IFile } from "../file/IFile.js";
-import { UploadTargetDirectoryError, type IStartedUpload } from "../upload/UploadService.js";
+import { DiFSError, httpStatusForDiFSError } from "../fs/DiFSError.js";
+import { diFSContext } from "../fs/DiFSContext.js";
+import type { DiFSStartedWrite } from "../fs/DiFS.js";
 import Log from "../Log.js";
 
 /**
@@ -137,12 +138,13 @@ export async function serveMountPath(app: DICloudApp, req: Request, res: Respons
         return;
     }
 
-    const fs = app.getFs();
-    if (!fs.existsSync(virtualPath)) {
+    const dfs = app.getDiFS();
+    const pathType = dfs.type(virtualPath);
+    if (pathType === "missing") {
         res.status(404).send("Not found");
         return;
     }
-    if (fs.statSync(virtualPath).isDirectory()) {
+    if (pathType === "directory") {
         if (!req.path.endsWith("/") && virtualPath !== "/") {
             redirectToDirectory(req, res, virtualPath, urlPrefix);
             return;
@@ -171,7 +173,7 @@ export function redirectToDirectory(req: Request, res: Response, virtualPath: st
  */
 export function sendDirectoryListing(app: DICloudApp, req: Request, res: Response, dirPath: string): void {
     const displayPath = dirPath.endsWith("/") ? dirPath : dirPath + "/";
-    const rows = app.getFs().getFilesAndFolders(dirPath).map((entry) => {
+    const rows = app.getDiFS().list(dirPath).map((entry) => {
         const href = encodeURIComponent(entry.name) + (entry.file ? "" : "/");
         const label = escapeHtml(entry.name + (entry.file ? "" : "/"));
         const when = formatListingDate(entry.modified ?? entry.created);
@@ -217,106 +219,70 @@ function formatListingDate(ms: number | undefined): string {
 /* Files                                                                                     */
 /* ----------------------------------------------------------------------------------------- */
 
-/** Plaintext size of a stored file (the encryption tags of its records are not part of the file). */
-function plainSize(app: DICloudApp, file: IFile): number {
-    return app.getProvider().plaintextSize(file);
-}
-
 /**
- * Serves a file for GET/HEAD, with single-range support.
- *
- * While an upload of the file is still being flushed to the provider, a GET is served from the sealed
- * staged copy when there is one (exactly like the WebDAV handler), and otherwise waits for the upload
- * to settle rather than serving a prefix. A HEAD never waits: it reports the size the file is going to
- * have (`visibleSize` of the live upload).
+ * Serves a file for GET/HEAD, with single-range support, through DiFS.openRead: a live upload is
+ * awaited until sealed and served from its staged copy (ranges cut locally), a committed file is
+ * fetched from the provider by range under a chunk lease. A HEAD never waits: DiFS.stat reports the
+ * size the file is going to have.
  */
 export async function sendHttpFile(app: DICloudApp, req: Request, res: Response, filePath: string, options: { etag?: string } = {}): Promise<void> {
-    const fs = app.getFs();
-    if (!fs.pathExists(filePath) || !fs.statSync(filePath).isFile()) {
+    const dfs = app.getDiFS();
+    if (dfs.type(filePath) !== "file") {
         res.status(404).send("Not found");
         return;
     }
 
     const isHead = req.method.toUpperCase() === "HEAD";
-    const live = app.getStaging().getLive(filePath);
-    const file = fs.getFile(filePath);
+    const stat = dfs.stat(filePath);
 
     if (isHead) {
-        const size = live?.visibleSize ?? plainSize(app, file);
-        const modified = live ? new Date(live.createdAt) : new Date(file.modified);
-        setFileHeaders(req, res, filePath, size, modified, options.etag);
+        setFileHeaders(req, res, filePath, stat.size, new Date(stat.modified), options.etag);
         res.end();
         return;
     }
 
-    let stream: Readable | undefined;
-    let size: number | undefined;
-    let settledFile: IFile | undefined;
-    let fromStaged = false;
-
-    if (live) {
-        const complete = live.sealed || (live.declaredSize !== null && await live.waitUntilSealed());
-        if (complete && !live.isTerminal && live.hasLocalCopy && live.finalSize !== null && app.getStaging().getLive(filePath) === live) {
-            try {
-                stream = await live.createCompleteReadStream!();
-                size = live.finalSize;
-                fromStaged = true;
-            } catch (err) {
-                Log.info("[HttpEndpoint]", "Staged copy is gone, falling back to the provider: " + filePath, err ?? "");
-            }
-        }
+    const range = parseRangeHeader(req.headers.range, stat.size);
+    if (range === "unsatisfiable") {
+        setFileHeaders(req, res, filePath, 0, new Date(stat.modified), options.etag);
+        res.setHeader("Content-Range", `bytes */${stat.size}`);
+        res.status(416).end();
+        return;
     }
 
-    if (!stream) {
-        await app.getStaging().whenSettled(filePath);
-        await app.getDownloadStaging().whenSettled(filePath);
-        if (resDestroyed(res) || !fs.pathExists(filePath) || !fs.statSync(filePath).isFile()) {
-            if (!resDestroyed(res)) {
-                res.status(404).send("Not found");
-            }
+    let handle;
+    try {
+        handle = await dfs.openRead(filePath, {
+            range: range ?? undefined,
+            context: diFSContext("http"),
+        });
+    } catch (err) {
+        if (resDestroyed(res)) {
             return;
         }
-        settledFile = fs.getFile(filePath);
-        size = plainSize(app, settledFile);
+        if (err instanceof DiFSError) {
+            res.status(httpStatusForDiFSError(err)).send(err.message);
+            return;
+        }
+        throw err;
     }
 
     if (resDestroyed(res)) {
-        stream?.destroy();
+        handle.close();
         return;
     }
 
-    const modified = new Date(fs.getFile(filePath).modified);
-    const range = parseRangeHeader(req.headers.range, size!);
-
-    if (range === "unsatisfiable") {
-        setFileHeaders(req, res, filePath, 0, modified, options.etag);
-        res.setHeader("Content-Range", `bytes */${size}`);
-        res.status(416).end();
-        stream?.destroy();
-        return;
-    }
-
-    if (!stream) {
-        // A settled file is fetched from the provider by range: only the chunks overlapping it are
-        // downloaded, so the stream already holds exactly the requested bytes.
-        stream = (settledFile!.size === 0 || settledFile!.chunks.length === 0)
-            ? Readable.from([])
-            : await app.createReadStream(settledFile!, range ?? undefined);
-    }
-
-    let body: Readable = stream;
+    const modified = handle.modified;
+    const size = handle.size;
     if (range) {
         setFileHeaders(req, res, filePath, range.end - range.start + 1, modified, options.etag);
         res.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${size}`);
         res.status(206);
-        // The staged copy is local, so cutting the range out of its full stream costs no downloads.
-        body = fromStaged ? sliceStream(stream, range.start, range.end) : stream;
     } else {
-        setFileHeaders(req, res, filePath, size!, modified, options.etag);
+        setFileHeaders(req, res, filePath, size, modified, options.etag);
         res.status(200);
     }
 
-    body.on("error", (err) => {
+    handle.stream.on("error", (err) => {
         Log.error("[HttpEndpoint]", "Failed to stream " + filePath, err);
         if (!res.headersSent) {
             res.status(500).send("Failed to read file");
@@ -325,10 +291,10 @@ export async function sendHttpFile(app: DICloudApp, req: Request, res: Response,
         }
     });
     res.on("close", () => {
-        stream!.destroy();
+        handle.close();
     });
 
-    body.pipe(res);
+    handle.stream.pipe(res);
 }
 
 function setFileHeaders(_req: Request, res: Response, filePath: string, size: number, modified: Date, etag?: string): void {
@@ -381,33 +347,6 @@ export function parseRangeHeader(header: string | string[] | undefined, size: nu
     return { start, end };
 }
 
-/** A read stream limited to the inclusive byte range, discarding the prefix without buffering it. */
-function sliceStream(source: Readable, start: number, end: number): Readable {
-    async function* slice(): AsyncGenerator<Buffer> {
-        let position = 0;
-        for await (const chunk of source) {
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-            const chunkStart = position;
-            const chunkEnd = position + buf.length - 1;
-            position += buf.length;
-            if (chunkEnd < start) {
-                continue;
-            }
-            if (chunkStart > end) {
-                break;
-            }
-            yield buf.subarray(
-                Math.max(0, start - chunkStart),
-                Math.min(buf.length, end - chunkStart + 1),
-            );
-            if (chunkEnd >= end) {
-                break;
-            }
-        }
-    }
-    return Readable.from(slice(), { objectMode: false });
-}
-
 /* ----------------------------------------------------------------------------------------- */
 /* Upload (PUT)                                                                              */
 /* ----------------------------------------------------------------------------------------- */
@@ -426,18 +365,22 @@ export async function handleHttpUpload(app: DICloudApp, req: Request, res: Respo
         return;
     }
 
-    let started: IStartedUpload;
+    let started: DiFSStartedWrite;
     try {
-        started = await uploads.startUpload({
+        started = await app.getDiFS().beginWrite({
             targetPath: target,
             declaredSize: declaredSize(req),
             request: req,
+            context: diFSContext("http"),
         });
     } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
         // The body was never consumed: drain it so the connection can close cleanly after the answer.
         req.resume();
-        sendUploadError(req, res, error, error instanceof UploadTargetDirectoryError ? 409 : uploads.statusForError(error));
+        const status = err instanceof DiFSError
+            ? (err.code === "is-directory" ? 409 : httpStatusForDiFSError(err))
+            : uploads.statusForError(error);
+        sendUploadError(req, res, error, status);
         return;
     }
 

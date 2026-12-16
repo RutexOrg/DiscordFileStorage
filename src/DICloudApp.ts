@@ -16,6 +16,10 @@ import { StagingOptions } from './staging/types.js';
 import UploadService from './upload/UploadService.js';
 import CopyService from './copy/CopyService.js';
 import SnapshotStore, { SnapshotOptions } from './backup/SnapshotStore.js';
+import DiFS from './fs/DiFS.js';
+import DiFSMetadataStore, { type DiFSMetadataSaveOptions } from './fs/DiFSMetadataStore.js';
+import { LocalDiFSIndexLock, type DiFSIndexLease, type DiFSIndexLock } from './fs/DiFSIndexLock.js';
+import type { DirectoryJSON } from 'memfs/lib/volume.js';
 import { Readable, Writable } from 'stream';
 import Log from './Log.js';
 
@@ -43,6 +47,17 @@ export interface DICloudAppOptions extends ClientOptions {
 
     /** Settings of the boot/shutdown filesystem-image backups. Defaults: enabled, automatic folder, keep 10. */
     snapshots?: Partial<SnapshotOptions>;
+
+    /**
+     * Load the index read-only for inspection instead of taking the writer lease
+     * (`--allow-read-index`): no servers, no staging, no saves. A second process may only see
+     * this index through that mode.
+     */
+    allowReadIndex?: boolean;
+    /** Folder of the same-host index lock files. Tests point this at a per-app temp folder. */
+    indexLockDirectory?: string;
+    /** Set false to skip the index lease entirely (test doubles embedding the app machinery). */
+    indexLockEnabled?: boolean;
 }
 
 /**
@@ -62,9 +77,6 @@ export default class DICloudApp {
 
     private metadataMessage!: Message<boolean>;
     private fs!: VolumeEx;
-
-    private debounceTimeout: NodeJS.Timeout | undefined;
-    private debounceTimeoutTime: number;
 
     private saveToDisk: boolean = false;
 
@@ -92,6 +104,16 @@ export default class DICloudApp {
     private copies: CopyService;
     /** Boot/shutdown backups of the filesystem image on the real filesystem. */
     private snapshots: SnapshotStore;
+    /** Owns the loaded tree and serialized/debounced persistence of its image. */
+    private metadataStore: DiFSMetadataStore;
+    /** Protocol-agnostic filesystem core shared by every transport (WebDAV today, FTP later). */
+    private dfs: DiFS;
+    private readonly indexLock: DiFSIndexLock;
+    private readonly allowReadIndexRequested: boolean;
+    private readonly indexLockEnabled: boolean;
+    private indexLease?: DiFSIndexLease;
+    /** True under a read lease (`--allow-read-index`): mutations and saves are refused. */
+    private indexReadOnly = false;
 
     /** How long `shutdown()` waits for uploads whose client is done but whose provider flush is still running. */
     private readonly shutdownGraceMs = 10_000;
@@ -118,7 +140,6 @@ export default class DICloudApp {
         this.encryptPassword = options.encryptPassword ?? "";
 
 
-        this.debounceTimeoutTime = options.saveTimeout;
         this.saveToDisk = options.saveToDisk;
 
 
@@ -129,6 +150,15 @@ export default class DICloudApp {
         this.downloadStaging = new DownloadStaging();
         this.copies = new CopyService(this);
         this.snapshots = new SnapshotStore(options.snapshots);
+        this.metadataStore = new DiFSMetadataStore({
+            persist: (json, saveOptions) => this.persistMetadata(json, saveOptions),
+            debounceMs: options.saveTimeout,
+            isReadOnly: () => this.indexReadOnly || this.cleanupMode,
+        });
+        this.allowReadIndexRequested = options.allowReadIndex ?? false;
+        this.indexLockEnabled = options.indexLockEnabled ?? true;
+        this.indexLock = new LocalDiFSIndexLock(options.indexLockDirectory);
+        this.dfs = new DiFS(this);
     }
 
     public shouldEncryptFiles(): boolean {
@@ -169,14 +199,50 @@ export default class DICloudApp {
         Log.info("Initializing DICloud...");
         await this.waitForReady();
         Log.info("Client authenticated...")
-        await this.preload();
+        const readOnlyRequested = this.allowReadIndexRequested;
+        await this.preload(!readOnlyRequested);
         await this.snapshots.init();
+        await this.acquireIndexLease(readOnlyRequested);
+        if (this.indexReadOnly) {
+            // Read-only index inspection (`--allow-read-index`): load only. No staging area (it
+            // would clear the writer process's folder), no deletion ticker, no snapshot rotation
+            // races with the writer, and saves are refused by the metadata store.
+            this.cleanupMode = true;
+            await this.loadFiles(false);
+            Log.info("DICloud initialized read-only, files loaded: ", Object.keys(this.fs.toJSON()).length);
+            return;
+        }
         await this.loadFiles();
         this.backupFilesystemImage("boot");
         Log.info("DICloud initialized, files loaded: ", Object.keys(this.fs.toJSON()).length);
 
         await this.staging.init();
         await this.downloadStaging.init();
+    }
+
+    /**
+     * Takes the single-writer lease on this index. When another process owns it the boot is
+     * refused, unless read-only inspection was requested — then the lease is shared/read-only
+     * and this process never writes the index.
+     */
+    private async acquireIndexLease(allowReadIndex: boolean): Promise<void> {
+        if (!this.indexLockEnabled) {
+            this.indexReadOnly = allowReadIndex;
+            return;
+        }
+        this.indexLease = await this.indexLock.acquire(
+            { guildId: this.guildId, metaChannelId: this.metaChannel.id },
+            { allowReadIndex },
+        );
+        this.indexReadOnly = this.indexLease.mode === "read";
+        if (this.indexReadOnly) {
+            Log.info("Index lease is read-only (--allow-read-index): this process will not write the index.");
+        }
+    }
+
+    /** True in read-only index mode: DiFS refuses every mutation and saves are skipped. */
+    public isIndexReadOnly(): boolean {
+        return this.indexReadOnly;
     }
 
     /**
@@ -191,8 +257,13 @@ export default class DICloudApp {
         Log.info("Client authenticated...")
         await this.preload(false);
         await this.snapshots.init();
+        // Cleanup must not run against an index another process is writing (its in-flight
+        // chunks would look orphaned) — unless it was asked for read-only inspection.
+        await this.acquireIndexLease(this.allowReadIndexRequested);
         await this.loadFiles(false);
-        this.backupFilesystemImage("boot");
+        if (!this.indexReadOnly) {
+            this.backupFilesystemImage("boot");
+        }
         Log.info("DICloud initialized for cleanup, files loaded: ", Object.keys(this.fs.toJSON()).length);
     }
 
@@ -326,7 +397,7 @@ export default class DICloudApp {
         try {
             const data = JSON.parse(file.data.toString()) as IFilesDesc;
 
-            this.fs = VolumeEx.fromJSON(data as any);
+            this.fs = this.metadataStore.loadFromJSON(data as any);
             this.metadataMessage = message;
 
         } catch (e) {
@@ -338,7 +409,7 @@ export default class DICloudApp {
                 try {
                     const raw = nodeFS.readFileSync(backupPath);
                     const data = JSON.parse(raw.toString()) as IFilesDesc;
-                    this.fs = VolumeEx.fromJSON(data as any);
+                    this.fs = this.metadataStore.loadFromJSON(data as any);
                     this.metadataMessage = message;
                     Log.info("Loaded metadata from the local backup at " + backupPath + "; the Discord copy will be repaired on the next save.");
                     if (!this.cleanupMode) {
@@ -355,22 +426,29 @@ export default class DICloudApp {
 
     }
 
+    /**
+     * Saves the current filesystem image through the metadata store (serialized, so overlapping
+     * saves can never land out of order) to the metadata message in Discord.
+     */
     public saveFiles(saveToDriveOnly: boolean = false, driveSaveForce: boolean = false): Promise<void> {
         Log.info("Saving files...");
-        return new Promise<void>((resolve, reject) => {
-            if (this.saveToDisk || driveSaveForce) {
-                this.saveToDrive();
-    
-                if (saveToDriveOnly) {
-                    resolve();
-                    return;
-                }
-            }
-    
-            const json = this.fs.toJSON()
-            const file = JSON.stringify(json);
-    
-            this.metadataMessage.edit({
+        const driveOnly = saveToDriveOnly && (this.saveToDisk || driveSaveForce);
+        return this.metadataStore.saveNow({ driveOnly, forceDrive: driveSaveForce });
+    }
+
+    /** The store's persist implementation: local drive copy (when configured) + metadata message edit. */
+    private async persistMetadata(json: DirectoryJSON, options: DiFSMetadataSaveOptions): Promise<void> {
+        if (options.driveOnly) {
+            this.saveToDrive();
+            return;
+        }
+        if (this.saveToDisk || options.forceDrive) {
+            this.saveToDrive();
+        }
+
+        const file = JSON.stringify(json);
+        try {
+            await this.metadataMessage.edit({
                 files: [{
                     name: "discordfs.json",
                     attachment: Buffer.from(file)
@@ -381,14 +459,12 @@ export default class DICloudApp {
                     + '\n' + 'Files: ' + Object.keys(json).length + ' files'
                     + '\n' + 'Total Size: ' + (Math.floor(this.fs.getTreeSizeRecursive("/") / 1000 / 1000)) + ' MB'
                     + '\n' + 'Hash: (' + objectHash(json) + ')'
-            })
-            .then(() => resolve())
-            .catch((err) => {
-                Log.info("Failed to save metadata message: " + err);
-                this.saveToDrive();
-                reject(err);
             });
-        });
+        } catch (err) {
+            Log.info("Failed to save metadata message: " + err);
+            this.saveToDrive();
+            throw err;
+        }
     }
 
     private saveToDrive() {
@@ -404,19 +480,10 @@ export default class DICloudApp {
 
     /**
      * Method that indicates that files were changed and should be saved to the provider.
+     * Debouncing and serialization live in the metadata store now.
      */
     public markForUpload() {
-        if (this.debounceTimeout) {
-            clearTimeout(this.debounceTimeout);
-            this.debounceTimeout = undefined;
-        }
-
-        this.debounceTimeout = setTimeout(() => {
-            this.debounceTimeout = undefined;
-            // A failed save is reported (and falls back to the local copy inside saveFiles); it must not
-            // become an unhandled rejection that could take the process down.
-            this.saveFiles().catch((err) => Log.error("Saving the metadata failed; will retry with the next change", err));
-        }, this.debounceTimeoutTime);
+        this.metadataStore.markDirty();
     }
 
     /**
@@ -467,9 +534,19 @@ export default class DICloudApp {
         return this.snapshots;
     }
 
+    /** The protocol-agnostic filesystem core every transport should go through. */
+    public getDiFS(): DiFS {
+        return this.dfs;
+    }
+
+    public getMetadataStore(): DiFSMetadataStore {
+        return this.metadataStore;
+    }
+
     /** Best-effort backup of the current filesystem image; never throws and never blocks boot/shutdown. */
     private backupFilesystemImage(label: "boot" | "shutdown"): void {
-        if (!this.fs) {
+        if (!this.fs || this.indexReadOnly) {
+            // A read-only inspector must not rotate the writer process's snapshot folder.
             return;
         }
         try {
@@ -528,8 +605,7 @@ export default class DICloudApp {
         }
         
         clearInterval(this.tickInterval);
-        clearInterval(this.debounceTimeout);
-        this.debounceTimeout = undefined;
+        this.metadataStore.clearPendingSave();
 
         await this.copies.stop();
         await this.staging.stop(this.shutdownGraceMs);
@@ -547,6 +623,8 @@ export default class DICloudApp {
         // A backup of the final filesystem image, whatever the Discord save above did: this is the copy
         // that survives on the real filesystem even when the metadata message could not be updated.
         this.backupFilesystemImage("shutdown");
+        await this.indexLease?.release().catch(() => undefined);
+        this.indexLease = undefined;
         await this.discordClient.destroy();
         if (DICloudApp.instance === this) {
             DICloudApp.instance = undefined;

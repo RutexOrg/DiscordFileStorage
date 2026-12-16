@@ -175,6 +175,11 @@ export default class CopyService {
         if (overwritten && !args.overwrite) {
             throw new CopyError(409, "Destination already exists: " + to);
         }
+        // Writer-lock preflight, before anything is pinned or staged: a live upload at (or below)
+        // the destination rejects the whole copy instead of aborting that upload or half-copying.
+        if (this.host.getStaging().hasLiveInTree(to)) {
+            throw new CopyError(423, "Destination has a live upload: " + to);
+        }
 
         const depth = args.depth ?? -1;
         const jobs: IFileCopyJob[] = [];
