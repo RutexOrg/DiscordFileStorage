@@ -148,7 +148,7 @@ export async function reportOrphanedAttachments(
             "[clean] Removing " + messageIds.length + " orphaned messages (" +
             result.orphans.length + " attachments) from the provider...",
         );
-        provider.addToDeletionQueue(messageIds.map((message) => ({ message })));
+        provider.addToDeletionQueue(messageIds);
         // The core drives provider work: tick through DiFS and let the provider pace itself.
         while (provider.deletionQueue.length > 0) {
             const before = provider.deletionQueue.length;

@@ -67,7 +67,7 @@ export default class DiscordFileProvider extends BaseProvider {
 
         if (isAbandoned()) {
             Log.info(`[${file.name}] Chunk ${chunkNumber} arrived after the upload was abandoned, deleting it.`);
-            this.addToDeletionQueue([{ message: messageId }]);
+            this.addToDeletionQueue([messageId]);
             return;
         }
 
@@ -231,15 +231,15 @@ export default class DiscordFileProvider extends BaseProvider {
         this.scheduleNextDeletion();
 
         Log.info(
-            "[provider] Deleting message " + info.message +
+            "[provider] Deleting message " + info +
             " (" + this.deletionQueue.length + " left in queue)",
         );
         try {
-            await this.transport.deleteChannelMessage(info.message);
-            Log.info("[provider] Deleted message " + info.message);
+            await this.transport.deleteChannelMessage(info);
+            Log.info("[provider] Deleted message " + info);
         } catch (e) {
             Log.error(e);
-            Log.error("Failed to delete message: " + info.message);
+            Log.error("Failed to delete message: " + info);
         }
     }
 

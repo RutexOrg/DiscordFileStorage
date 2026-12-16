@@ -20,7 +20,7 @@ import DiFSMetadataStore, { type DiFSMetadataSaveOptions } from './fs/DiFSMetada
 import type { DiFSIndexLease } from './fs/DiFSIndexLock.js';
 import CompositeProvider, { type ProviderMode, type ProviderRuntimeState } from './provider/CompositeProvider.js';
 import RepairService from './provider/RepairService.js';
-import { auditFileRecoverability, type IBootAuditResult } from './provider/chunkModel.js';
+import { auditFileRecoverability, canonicalizeIndexJson, type IBootAuditResult } from './provider/chunkModel.js';
 import { LocalFileIndexStore, StubIndexStore, type IndexStore } from './fs/IndexStore.js';
 import DiscordIndexStore, { fetchAllChannelMessages } from './fs/DiscordIndexStore.js';
 import type { DirectoryJSON } from 'memfs/lib/volume.js';
@@ -317,7 +317,11 @@ export default class DICloudApp {
     /** Loads the index through the configured store and installs it in the metadata store. */
     private async loadIndexFromStore(): Promise<void> {
         const json = await this.indexStore.load(this.indexLocation);
-        this.fs = this.metadataStore.loadFromJSON(json);
+        // Fold the intermediate locator format (bare id + providerId field) into canonical
+        // stored-form locators before the image enters the JSON-backed volume; classic images
+        // without the field pass through byte-identical.
+        const canonical = canonicalizeIndexJson(json, this.provider.defaultProviderId);
+        this.fs = this.metadataStore.loadFromJSON(canonical);
     }
 
     /**

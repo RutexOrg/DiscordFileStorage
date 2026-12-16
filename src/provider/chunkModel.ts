@@ -11,25 +11,137 @@ import type { IFile, IChunkInfo } from "../file/IFile.js";
  *
  * A provider's copy of a chunk is *complete* when the sizes of its pieces (the top piece when it
  * belongs to that provider, plus its subChunks) add up to the chunk size.
+ *
+ * Piece locators encode their provider in a single string (the same `<providerId>:<id>` form used
+ * for pin keys): the bare provider-native id for the *default* provider, or `<providerId>:<nativeId>`
+ * for every other provider. Omitting the prefix for the default provider keeps classic
+ * single-Discord indexes byte-identical to the pre-multi-provider format. Readers additionally
+ * honour the intermediate format that stored the provider in a separate `providerId` field next to
+ * a bare id; that field is dropped from the in-memory entry the first time the chunk is flattened,
+ * so the next save rewrites the index in the canonical form. Provider ids never contain `:`
+ * (enforced by the composite), so splitting on the first colon is unambiguous even when a native
+ * id itself contains colons.
  */
 
 export interface IPhysicalChunk {
-    /** Provider-native locator, opaque outside its provider. */
+    /** Stored locator: bare native id for the default provider, else `<providerId>:<nativeId>`. */
     id: string;
     /** Stored bytes held by this piece. */
     size: number;
-    providerId: string;
 }
 
-/** A reference to one physical piece: which provider holds it, and its locator there. */
-export interface IChunkRef {
-    providerId: string;
-    id: string;
+const LOCATOR_PROVIDER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/** Splits a locator into its encoded provider (when prefixed) and the provider-native id. */
+function splitLocator(id: string): { providerId?: string; nativeId: string } {
+    const colon = id.indexOf(":");
+    if (colon > 0) {
+        const prefix = id.slice(0, colon);
+        const nativeId = id.slice(colon + 1);
+        if (nativeId.length > 0 && LOCATOR_PROVIDER_PATTERN.test(prefix)) {
+            return { providerId: prefix, nativeId };
+        }
+    }
+    return { nativeId: id };
 }
 
-/** The provider id of a chunk entry, falling back to the default (legacy entries carry none). */
+/** The stored locator for a piece: bare native id for the default provider, prefixed otherwise. */
+export function locatorFor(providerId: string, nativeId: string, defaultProviderId: string): string {
+    return providerId === defaultProviderId ? nativeId : providerId + ":" + nativeId;
+}
+
+/** The provider a stored locator belongs to (the default provider when it carries no prefix). */
+export function providerOfLocator(id: string, defaultProviderId: string): string {
+    return splitLocator(id).providerId ?? defaultProviderId;
+}
+
+/** The provider-native part of a stored locator (the locator itself when unprefixed). */
+export function nativeIdOfLocator(id: string): string {
+    return splitLocator(id).nativeId;
+}
+
+/**
+ * The provider id recorded in the separate legacy `providerId` field of an older index entry, if
+ * any. The field is no longer part of {@link IChunkInfo}; it is read (and then dropped) only so
+ * indexes written by the intermediate format keep loading.
+ */
+function legacyProviderId(entry: IChunkInfo): string | undefined {
+    const value = (entry as { providerId?: unknown }).providerId;
+    return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/** The canonical stored locator for one entry, dropping its legacy `providerId` field if present. */
+function storedLocatorOf(entry: IChunkInfo, defaultProviderId: string): string {
+    const { providerId: prefixed, nativeId } = splitLocator(entry.id);
+    const providerId = prefixed ?? legacyProviderId(entry) ?? defaultProviderId;
+    delete (entry as { providerId?: unknown }).providerId;
+    return locatorFor(providerId, nativeId, defaultProviderId);
+}
+
+/** The provider that holds this chunk entry's own piece (prefix, legacy field, or the default). */
 export function chunkProviderId(chunk: IChunkInfo, defaultProviderId: string): string {
-    return chunk.providerId ?? defaultProviderId;
+    return splitLocator(chunk.id).providerId ?? legacyProviderId(chunk) ?? defaultProviderId;
+}
+
+/**
+ * Rewrites a just-written chunk list (native ids recorded by a member provider) into stored-form
+ * locators for `providerId`, dropping any separate legacy `providerId` fields.
+ */
+export function canonicalizeChunkLocators(chunks: IChunkInfo[], providerId: string, defaultProviderId: string): void {
+    for (const chunk of chunks) {
+        chunk.id = locatorFor(providerId, nativeIdOfLocator(chunk.id), defaultProviderId);
+        delete (chunk as { providerId?: unknown }).providerId;
+        if (chunk.subChunks) {
+            canonicalizeChunkLocators(chunk.subChunks, providerId, defaultProviderId);
+        }
+    }
+}
+
+/**
+ * Rewrites a persisted index image (path → file JSON) from the intermediate locator format
+ * (bare id + separate `providerId` field) to canonical stored-form locators. Runs at index load,
+ * before the image enters the JSON-backed volume, so the legacy field never survives into a later
+ * save. Files without the legacy field are left byte-identical, and the original record object is
+ * returned unchanged when nothing needed rewriting.
+ */
+export function canonicalizeIndexJson<T extends Record<string, string | Buffer | null>>(json: T, defaultProviderId: string): T {
+    let result: Record<string, string | Buffer | null> | undefined;
+    for (const [path, content] of Object.entries(json)) {
+        if (typeof content !== "string" || !content.includes("providerId")) {
+            continue;
+        }
+        let file: IFile;
+        try {
+            file = JSON.parse(content) as IFile;
+        } catch {
+            continue;
+        }
+        if (!Array.isArray(file?.chunks)) {
+            continue;
+        }
+        let changed = false;
+        const walk = (chunks: IChunkInfo[]): void => {
+            for (const chunk of chunks) {
+                if (legacyProviderId(chunk) !== undefined) {
+                    changed = true;
+                }
+                const canonical = storedLocatorOf(chunk, defaultProviderId);
+                if (canonical !== chunk.id) {
+                    chunk.id = canonical;
+                    changed = true;
+                }
+                if (chunk.subChunks) {
+                    walk(chunk.subChunks);
+                }
+            }
+        };
+        walk(file.chunks);
+        if (changed) {
+            result ??= { ...json };
+            result[path] = JSON.stringify(file);
+        }
+    }
+    return (result ?? json) as T;
 }
 
 /**
@@ -54,17 +166,17 @@ export function piecesOfChunk(chunk: IChunkInfo, defaultProviderId: string): IPh
     const pieces: IPhysicalChunk[] = [];
     const topSize = topPieceSize(chunk, defaultProviderId);
     if (chunk.id && topSize > 0) {
-        pieces.push({ id: chunk.id, size: topSize, providerId: chunkProviderId(chunk, defaultProviderId) });
+        pieces.push({ id: storedLocatorOf(chunk, defaultProviderId), size: topSize });
     }
     for (const sub of chunk.subChunks ?? []) {
-        pieces.push({ id: sub.id, size: sub.size, providerId: chunkProviderId(sub, defaultProviderId) });
+        pieces.push({ id: storedLocatorOf(sub, defaultProviderId), size: sub.size });
     }
     return pieces;
 }
 
 /** The pieces of one logical chunk held by one provider, in stored order. */
 export function piecesForProvider(chunk: IChunkInfo, providerId: string, defaultProviderId: string): IPhysicalChunk[] {
-    return piecesOfChunk(chunk, defaultProviderId).filter((piece) => piece.providerId === providerId);
+    return piecesOfChunk(chunk, defaultProviderId).filter((piece) => providerOfLocator(piece.id, defaultProviderId) === providerId);
 }
 
 /** True when `providerId` holds a complete copy of this logical chunk. */
@@ -94,9 +206,9 @@ export function flattenChunks(chunks: readonly IChunkInfo[], defaultProviderId: 
     return chunks.flatMap((chunk) => piecesOfChunk(chunk, defaultProviderId));
 }
 
-/** References to every physical piece of a file (pin/deletion input). */
-export function chunkRefsOf(file: IFile, defaultProviderId: string): IChunkRef[] {
-    return flattenFileChunks(file, defaultProviderId).map((piece) => ({ providerId: piece.providerId, id: piece.id }));
+/** Stored locators of every physical piece of a file (pin/deletion input). */
+export function chunkRefsOf(file: IFile, defaultProviderId: string): string[] {
+    return flattenFileChunks(file, defaultProviderId).map((piece) => piece.id);
 }
 
 /**
@@ -116,12 +228,14 @@ export function appendPiecesToChunk(chunk: IChunkInfo, pieces: IPhysicalChunk[])
  * Builds one logical chunk entry from the physical pieces recorded for its range. `orderedProviders`
  * is the preference order: the first provider with a complete copy becomes the top entry (its first
  * piece is `id`, the rest follow in `subChunks`), then every other provider's pieces in order.
- * Returns undefined when no piece was recorded at all.
+ * Piece ids are normalized to stored-form locators for their provider. Returns undefined when no
+ * piece was recorded at all.
  */
 export function assembleLogicalChunk(
     size: number,
     piecesByProvider: ReadonlyMap<string, IPhysicalChunk[]>,
     orderedProviders: readonly string[],
+    defaultProviderId: string,
 ): IChunkInfo | undefined {
     const ordered = [...orderedProviders.filter((id) => (piecesByProvider.get(id)?.length ?? 0) > 0)];
     for (const id of piecesByProvider.keys()) {
@@ -140,22 +254,23 @@ export function assembleLogicalChunk(
     if (!first) {
         return undefined;
     }
+    const storedId = (providerId: string, piece: IPhysicalChunk): string =>
+        locatorFor(providerId, nativeIdOfLocator(piece.id), defaultProviderId);
     const subChunks: IChunkInfo[] = [];
     for (const piece of topPieces.slice(1)) {
-        subChunks.push({ id: piece.id, size: piece.size, providerId: piece.providerId });
+        subChunks.push({ id: storedId(topProvider, piece), size: piece.size });
     }
     for (const id of ordered) {
         if (id === topProvider) {
             continue;
         }
         for (const piece of piecesByProvider.get(id) ?? []) {
-            subChunks.push({ id: piece.id, size: piece.size, providerId: piece.providerId });
+            subChunks.push({ id: storedId(id, piece), size: piece.size });
         }
     }
     return {
-        id: first.id,
+        id: storedId(topProvider, first),
         size,
-        providerId: topProvider,
         ...(subChunks.length > 0 ? { subChunks } : {}),
     };
 }
@@ -195,7 +310,7 @@ export function auditFileRecoverability(
         const details: string[] = [];
         file.chunks.forEach((chunk, index) => {
             const pieces = piecesOfChunk(chunk, defaultProviderId);
-            const referenced = new Set(pieces.map((piece) => piece.providerId));
+            const referenced = new Set(pieces.map((piece) => providerOfLocator(piece.id, defaultProviderId)));
             const served = [...enabledProviderIds].some((id) => hasCompleteCopy(chunk, id, defaultProviderId));
             if (!served) {
                 badChunks.push(index);

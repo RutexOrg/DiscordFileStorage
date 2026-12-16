@@ -15,8 +15,10 @@ import { createVFile, type IFile } from "../src/file/IFile.js";
 import {
     auditFileRecoverability,
     hasCompleteCopy,
+    nativeIdOfLocator,
     piecesForProvider,
     piecesOfChunk,
+    providerOfLocator,
 } from "../src/provider/chunkModel.js";
 import { LocalFileIndexStore, StubIndexStore, UnsupportedIndexStoreError } from "../src/fs/IndexStore.js";
 import { bootWithClient } from "../bootloader.js";
@@ -70,14 +72,17 @@ test("composite validation: mixed modes, wrong counts and id mismatches refuse",
     ]), /does not match/);
 });
 
-test("single mode delegates unchanged and annotates chunk provider ids", async () => {
+test("single mode delegates unchanged and encodes the provider in chunk ids", async () => {
     const { group } = composite([{ id: "a", size: 4, mode: "single" }]);
     const file = createVFile("x.bin", 0, false);
     const data = Buffer.from("0123456789");
     await writeAll(group, file, data);
     assert.is(file.size, 10);
     assert.equal(file.chunks.map((c) => c.size), [4, 4, 2]);
-    assert.ok(file.chunks.every((c) => c.providerId === "a"));
+    // "a" is the default provider here, so its locators stay bare native ids — the classic
+    // single-provider shape, with no separate provider field anywhere in the stored JSON.
+    assert.ok(file.chunks.every((c) => providerOfLocator(c.id, "a") === "a"));
+    assert.not.ok(JSON.stringify(file.chunks).includes("providerId"), "no providerId field in stored chunks");
     assert.ok((await readAll(group, file)).equals(data));
 });
 
@@ -92,9 +97,11 @@ test("NAS mode duplicates every logical chunk, cut per provider capacity and gro
 
     assert.is(file.size, 10);
     assert.equal(file.chunks.map((c) => c.size), [4, 4, 2]);
-    // First logical chunk: one 4-byte piece on a, two 2-byte subChunks on b.
-    assert.is(file.chunks[0].providerId, "a");
-    assert.equal((file.chunks[0].subChunks ?? []).map((c) => [c.providerId, c.size]), [["b", 2], ["b", 2]]);
+    // First logical chunk: one 4-byte piece on a (bare id, the default), two 2-byte subChunks on b
+    // (prefixed "b:<nativeId>" locators).
+    assert.is(providerOfLocator(file.chunks[0].id, "a"), "a");
+    assert.equal((file.chunks[0].subChunks ?? []).map((c) => [providerOfLocator(c.id, "a"), c.size]), [["b", 2], ["b", 2]]);
+    assert.not.ok(JSON.stringify(file.chunks).includes("providerId"), "provider is encoded in the locator, not a field");
     for (const chunk of file.chunks) {
         assert.ok(hasCompleteCopy(chunk, "a", "a"));
         assert.ok(hasCompleteCopy(chunk, "b", "a"));
@@ -151,9 +158,9 @@ test("parallel mode round-robins chunks over free providers (one window each) an
     const providersUsed = new Set<string>();
     for (const chunk of file.chunks) {
         const pieces = piecesOfChunk(chunk, "a");
-        assert.is(new Set(pieces.map((p) => p.providerId)).size, 1, "each logical chunk has exactly one provider");
-        providersUsed.add(pieces[0].providerId);
-        const member = group.entryFor(pieces[0].providerId)!;
+        assert.is(new Set(pieces.map((p) => providerOfLocator(p.id, "a"))).size, 1, "each logical chunk has exactly one provider");
+        providersUsed.add(providerOfLocator(pieces[0].id, "a"));
+        const member = group.entryFor(providerOfLocator(pieces[0].id, "a"))!;
         assert.ok(chunk.size <= member.maxPartSize, "chunk fits its provider");
     }
     assert.is(providersUsed.size, 2, "both providers took chunks");
@@ -169,7 +176,7 @@ test("parallel mode re-dispatches a chunk whose provider failed to the other pro
     const data = Buffer.from("01234567");
     await writeAll(group, file, data);
     assert.ok((await readAll(group, file)).equals(data));
-    assert.is(file.chunks[0].providerId, "b", "the first chunk landed on b after a failed on it");
+    assert.is(providerOfLocator(file.chunks[0].id, "a"), "b", "the first chunk landed on b after a failed on it");
 });
 
 test("parallel encrypted files stay readable across providers (record size stored per file)", async () => {
@@ -245,14 +252,14 @@ test("boot audit distinguishes damaged chunks (only on a disabled provider) from
     const damagedFile: IFile = {
         ...createVFile("lost.bin", 0, false),
         size: 4,
-        chunks: [{ id: "x", size: 4, providerId: "gone" }],
+        chunks: [{ id: "gone:x", size: 4 }],
     };
     const degradedFile: IFile = {
         ...createVFile("ok.bin", 0, false),
         size: 4,
         chunks: [{
-            id: "a1", size: 4, providerId: "a",
-            subChunks: [{ id: "b1", size: 2, providerId: "b" }],
+            id: "a1", size: 4,
+            subChunks: [{ id: "b:b1", size: 2 }],
         }],
     };
     const result = auditFileRecoverability(
@@ -262,6 +269,35 @@ test("boot audit distinguishes damaged chunks (only on a disabled provider) from
     );
     assert.equal(result.damaged.map((d) => d.path), ["/lost.bin"]);
     assert.equal(result.degraded.map((d) => d.path), ["/ok.bin"]);
+});
+
+test("chunk locators: all three stored forms (prefixed, legacy providerId field, bare) normalize identically", () => {
+    // Intermediate format: bare native id + a separate providerId field (top and subChunk).
+    const legacyChunk = {
+        id: "a1", size: 4,
+        subChunks: [{ id: "b1", size: 2 }],
+    } as IFile["chunks"][number];
+    (legacyChunk as { providerId?: unknown }).providerId = "a";
+    (legacyChunk.subChunks![0] as { providerId?: unknown }).providerId = "b";
+
+    const pieces = piecesOfChunk(legacyChunk, "a");
+    assert.equal(pieces.map((p) => p.id), ["a1", "b:b1"], "legacy field folds into the locator (bare for the default provider)");
+    assert.is(providerOfLocator(pieces[1].id, "a"), "b");
+    assert.is(nativeIdOfLocator(pieces[1].id), "b1");
+    assert.not.ok("providerId" in legacyChunk, "the legacy field is dropped from the in-memory entry");
+    assert.not.ok("providerId" in legacyChunk.subChunks![0], "…including subChunks, so the next save is canonical");
+
+    // A legacy-field chunk on a non-default provider gets the prefix; a bare chunk is the default.
+    const goneChunk = { id: "x", size: 4 } as IFile["chunks"][number];
+    (goneChunk as { providerId?: unknown }).providerId = "gone";
+    assert.equal(piecesOfChunk(goneChunk, "a").map((p) => p.id), ["gone:x"]);
+    assert.is(providerOfLocator("12345", "a"), "a", "pre-multi-provider bare ids belong to the default provider");
+
+    // Already-canonical locators are stable (normalizing twice changes nothing), even when a
+    // native id itself contains a colon after the provider prefix.
+    const canonical = { id: "b:b1", size: 2 } as IFile["chunks"][number];
+    assert.equal(piecesOfChunk(canonical, "a").map((p) => p.id), ["b:b1"]);
+    assert.is(nativeIdOfLocator("telegram:a:b"), "a:b", "only the first colon separates provider from native id");
 });
 
 test("LocalFileIndexStore round-trips and StubIndexStore refuses loudly", async () => {
@@ -300,8 +336,8 @@ async function seedAuditDiscord(chunk: { id: string; size: number; providerId?: 
     const message = await discord.sendMessage(filesChannel.id, { files: [{ attachment: chunkData, name: "1-alive.bin" }] });
     const resolved = {
         ...chunk,
-        id: chunk.id === "REAL" ? message.id : chunk.id,
-        subChunks: chunk.subChunks?.map((sub) => ({ ...sub, id: sub.id === "REAL" ? message.id : sub.id })),
+        id: chunk.id.replaceAll("REAL", message.id),
+        subChunks: chunk.subChunks?.map((sub) => ({ ...sub, id: sub.id.replaceAll("REAL", message.id) })),
     };
     const metadata = {
         "/alive.bin": JSON.stringify({
@@ -317,7 +353,7 @@ async function seedAuditDiscord(chunk: { id: string; size: number; providerId?: 
 }
 
 test("boot refuses an index whose only copy is on a disabled provider, and boots a degraded one", async () => {
-    const damaged = await seedAuditDiscord({ id: "REAL", size: 5, providerId: "telegram" });
+    const damaged = await seedAuditDiscord({ id: "telegram:REAL", size: 5 });
     let refused: unknown;
     try {
         await bootWithClient(damaged.client, {
@@ -336,8 +372,8 @@ test("boot refuses an index whose only copy is on a disabled provider, and boots
     assert.ok(refused instanceof Error && /not held completely/.test(refused.message), "boot refused: " + String(refused));
 
     const degraded = await seedAuditDiscord({
-        id: "telegram-missing", size: 5, providerId: "telegram",
-        subChunks: [{ id: "REAL", size: 5, providerId: "discord" }],
+        id: "telegram:missing", size: 5,
+        subChunks: [{ id: "REAL", size: 5 }],
     });
     const app = await bootWithClient(degraded.client, {
         ...DEFAULT_BOOT_PARAMS,
@@ -363,6 +399,41 @@ test("boot refuses an index whose only copy is on a disabled provider, and boots
     } finally {
         await app.shutdown().catch(() => undefined);
         await degraded.discord.stop().catch(() => undefined);
+    }
+});
+
+test("boot reads an intermediate-format index (separate providerId field) and drops the field", async () => {
+    // The shape written by the previous multi-provider iteration: bare ids + a providerId field
+    // on the chunk and its subChunk. New code must still boot it, serve the Discord copy, and
+    // rewrite it canonically (the field disappears from the in-memory entries at flatten time).
+    const legacy = await seedAuditDiscord({
+        id: "telegram-missing", size: 5, providerId: "telegram",
+        subChunks: [{ id: "REAL", size: 5, providerId: "discord" }],
+    });
+    const app = await bootWithClient(legacy.client, {
+        ...DEFAULT_BOOT_PARAMS,
+        startWebdavServer: false,
+        stagingDirectory: tempDir("dicloud-legacy-audit-staging-"),
+        stagingFallbackDirectories: [],
+        snapshotDirectory: tempDir("dicloud-legacy-audit-snapshots-"),
+        indexLockSettleMs: 0,
+        storageProviders: [{ id: "discord", mode: "single" }],
+    });
+    try {
+        assert.is(app.getProviderStats().audit.degraded, 1, "boots as degraded, not damaged");
+        const chunk = app.getFs().getFile("/alive.bin").chunks[0];
+        assert.not.ok("providerId" in chunk, "legacy providerId field dropped after normalization");
+        assert.is(chunk.id, "telegram:telegram-missing", "top locator canonicalized to the encoded form");
+        const handle = await app.getDiFS().openRead("/alive.bin");
+        const parts: Buffer[] = [];
+        for await (const part of handle.stream) {
+            parts.push(Buffer.isBuffer(part) ? part : Buffer.from(part as Uint8Array));
+        }
+        handle.close();
+        assert.is(Buffer.concat(parts).toString(), "alive", "the Discord copy serves the file");
+    } finally {
+        await app.shutdown().catch(() => undefined);
+        await legacy.discord.stop().catch(() => undefined);
     }
 });
 

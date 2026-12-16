@@ -81,10 +81,14 @@ export default class DiscordIndexStore implements IndexStore {
                 // `force: true` is essential: a plain fetch(id) returns the *cached* message
                 // object unless forced, and Message#edit patches a clone without updating that
                 // cache — the lock claim would then verify against the pre-edit token forever.
+                // Fetch errors deliberately propagate instead of falling back to that cache: a
+                // cached copy's stale editedAt would make a live owner's heartbeat look dead
+                // (false takeover) — callers that can tolerate it (heartbeat, release,
+                // verifyStillOwned) already handle this rejection themselves.
                 const fresh = await this.deps.getMetaChannel().messages.fetch({
                     message: this.metadataMessage!.id,
                     force: true,
-                }).catch(() => this.metadataMessage!);
+                });
                 return { content: fresh.content, editedAt: fresh.editedTimestamp ?? null };
             },
             editMetadataContent: async (content) => {

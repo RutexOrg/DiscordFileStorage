@@ -1,9 +1,12 @@
 import { pipeline } from "stream/promises";
 import { Readable } from "stream";
+import { spawn } from "child_process";
+import os from "os";
 
 import { DiFSIndexLockedError } from "../src/fs/DiFSIndexLock.js";
 import DiscordDiFSIndexLock from "../src/fs/DiscordDiFSIndexLock.js";
 import {
+    isDiFSMetadataLockLocallyDead,
     parseDiFSMetadataLock,
     withDiFSIndexLockLine,
     type DiFSMetadataLockRecord,
@@ -19,6 +22,7 @@ import {
     get,
     makeData,
     request,
+    sleep,
     tempDir,
     test,
     withApp,
@@ -71,7 +75,7 @@ test("chunk pins are reference-counted: deletion stays deferred until the last r
 
         provider.pinChunkMessages([chunkId]);
         provider.pinChunkMessages([chunkId]);
-        provider.addToDeletionQueue([{ message: chunkId }]);
+        provider.addToDeletionQueue([chunkId]);
         await flushDeletionQueue(t.app);
         assert.ok(filesChannelMessages(t.discord).includes(chunkId), "deferred at two pins");
 
@@ -236,7 +240,7 @@ function fakeMetadataHost(initialContent: string, editedAt: number = Date.now())
 }
 
 function lockRecord(overrides: Partial<DiFSMetadataLockRecord> = {}): DiFSMetadataLockRecord {
-    return { token: "token-1", heartbeatAt: new Date().toISOString(), ...overrides };
+    return { token: "token-1", heartbeatAt: new Date().toISOString(), pid: 4242, host: "test-host", ...overrides };
 }
 
 test("the di-lock line round-trips through parse/insert/replace/remove without touching other lines", async () => {
@@ -244,12 +248,12 @@ test("the di-lock line round-trips through parse/insert/replace/remove without t
     const record = lockRecord();
     const withLock = withDiFSIndexLockLine(content, record);
     assert.equal(parseDiFSMetadataLock(withLock), record);
-    // The written line carries only token + heartbeatAt — no v/host/pid/startedAt junk.
+    // The written line carries token + heartbeatAt + the pid/host liveness fast path — no other junk.
     const lockLine = withLock.split("\n").find((line) => line.startsWith("di-lock:"))!;
-    assert.equal(Object.keys(JSON.parse(lockLine.slice("di-lock:".length).trim())), ["token", "heartbeatAt"]);
-    // A legacy line with the old junk fields still parses (extras ignored).
+    assert.equal(Object.keys(JSON.parse(lockLine.slice("di-lock:".length).trim())), ["token", "heartbeatAt", "pid", "host"]);
+    // A legacy line still parses: pid/host are kept, the old junk fields (v/startedAt) are dropped.
     const legacy = 'DiscordFS Metadata ✔\ndi-lock: {"v":1,"token":"old-token","host":"h","pid":4242,"startedAt":"2026-01-01T00:00:00.000Z","heartbeatAt":"2026-01-01T00:00:00.000Z"}';
-    assert.equal(parseDiFSMetadataLock(legacy), { token: "old-token", heartbeatAt: "2026-01-01T00:00:00.000Z" });
+    assert.equal(parseDiFSMetadataLock(legacy), { token: "old-token", heartbeatAt: "2026-01-01T00:00:00.000Z", pid: 4242, host: "h" });
     assert.ok(withLock.includes("Last saved: someday") && withLock.includes("Hash: (abc)"), "other lines preserved");
 
     const replaced = withDiFSIndexLockLine(withLock, lockRecord({ token: "token-2" }));
@@ -263,7 +267,8 @@ test("the di-lock line round-trips through parse/insert/replace/remove without t
 
 test("Discord lock: claim, refusal of a second writer, read lease, and release removes only our token", async () => {
     const fake = fakeMetadataHost("DiscordFS Metadata ✔\n\nLast saved: x");
-    const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
+    // Fast heartbeat: the watching second writer proves the owner alive from its next beat.
+    const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 25, staleMs: 75 });
     const info = { guildId: "g1", metaChannelId: "m1" };
 
     const lease = await lock.acquire(info, { allowReadIndex: false });
@@ -308,21 +313,100 @@ test("Discord lock: a stale owner's token is taken over", async () => {
     await lease.release();
 });
 
+test("Discord lock: a fresh-but-silent owner's lock is taken over in the same attempt once its heartbeat stops", async () => {
+    const fake = fakeMetadataHost("DiscordFS Metadata ✔\n\nLast saved: x");
+    // Owner claims, then "crashes": its 60s heartbeat never fires during the test, so the
+    // fresh stamp on its lock line never advances again.
+    const ownerLock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
+    const ownerLease = await ownerLock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, ownerLease.ownerId);
+
+    const challenger = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 25, staleMs: 150 });
+    const startedAt = Date.now();
+    const lease = await challenger.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.is(lease.mode, "write", "the challenger took over without a manual retry");
+    assert.not.ok(lease.ownerId === ownerLease.ownerId, "a fresh token replaced the dead owner's");
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId);
+    assert.ok(elapsedMs >= 100 && elapsedMs < 5_000, "takeover waited out the stale window only (" + elapsedMs + "ms)");
+    await lease.release();
+});
+
+test("Discord lock: locally-dead same-host owner is taken over instantly, without waiting out the stale window", async () => {
+    // A pid that provably no longer exists on this host.
+    const child = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+    await new Promise<void>((resolve, reject) => {
+        child.once("exit", () => resolve());
+        child.once("error", reject);
+    });
+    const deadRecord = lockRecord({ token: "dead-owner", pid: child.pid!, host: os.hostname() });
+    const fake = fakeMetadataHost(withDiFSIndexLockLine("DiscordFS Metadata ✔", deadRecord), Date.now());
+    assert.is(isDiFSMetadataLockLocallyDead(deadRecord, os.hostname(), () => false), true);
+    assert.is(isDiFSMetadataLockLocallyDead(deadRecord, os.hostname(), () => true), false, "a live pid is never locally dead");
+    assert.is(isDiFSMetadataLockLocallyDead(deadRecord, "some-other-host", () => false), false, "cross-host records are never locally dead");
+    assert.is(isDiFSMetadataLockLocallyDead({ ...deadRecord, pid: process.pid }, os.hostname(), () => false), false, "our own pid is never locally dead");
+
+    // Default-scale stale window (15s): the takeover must not wait for it.
+    const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
+    const startedAt = Date.now();
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.is(lease.mode, "write");
+    assert.not.ok(lease.ownerId === "dead-owner");
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId);
+    assert.ok(elapsedMs < 2_000, "dead same-host pid bypassed the stale window (" + elapsedMs + "ms)");
+    await lease.release();
+});
+
+test("Discord lock: an in-flight heartbeat cannot resurrect the lock line after release", async () => {
+    const fake = fakeMetadataHost("DiscordFS Metadata ✔");
+    // Slow every edit so heartbeats are genuinely in flight while release() runs.
+    const slowHost = {
+        readMetadataContent: fake.host.readMetadataContent,
+        editMetadataContent: async (content: string) => {
+            await sleep(25);
+            fake.state.content = content;
+            fake.state.editedAt = Date.now();
+        },
+    };
+    const lock = new DiscordDiFSIndexLock(slowHost, { settleMs: 0, heartbeatMs: 10, staleMs: 30 });
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+
+    await sleep(35); // let a heartbeat get in flight
+    await lease.release();
+    await sleep(120); // several heartbeat cadences pass
+
+    assert.is(parseDiFSMetadataLock(fake.state.content), undefined, "no zombie token resurrected after release");
+});
+
 test("Discord lock: a claim overwritten inside the settle window loses to the surviving token", async () => {
     const fake = fakeMetadataHost("DiscordFS Metadata ✔");
     const foreign = lockRecord({ token: "foreign-token" });
+    // The winner is alive: it keeps heartbeating its token while the loser watches.
+    let winnerHeartbeat: ReturnType<typeof setInterval> | undefined;
     // Simulate the other claimant's edit landing right after ours, before the verify re-read.
     fake.state.onEdit = () => {
         fake.state.onEdit = undefined;
         fake.state.content = withDiFSIndexLockLine(fake.state.content, foreign);
+        fake.state.editedAt = Date.now();
+        winnerHeartbeat = setInterval(() => {
+            fake.state.content = withDiFSIndexLockLine(fake.state.content, lockRecord({ token: "foreign-token" }));
+            fake.state.editedAt = Date.now();
+        }, 10);
     };
-    const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
+    const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 25, staleMs: 75 });
 
     let refused: unknown;
     try {
         await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
     } catch (err) {
         refused = err;
+    } finally {
+        if (winnerHeartbeat) {
+            clearInterval(winnerHeartbeat);
+        }
     }
     assert.ok(refused instanceof DiFSIndexLockedError, "the overwritten claimant refuses: " + String(refused));
     assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "the winner's token is untouched");

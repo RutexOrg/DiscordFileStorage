@@ -4,21 +4,23 @@ import { pipeline } from "stream/promises";
 import BaseProvider, {
     sliceByteRange,
     type IByteRange,
-    type IDelayedDeletionEntry,
     type IStagedCipher,
 } from "./BaseProvider.js";
 import { createVFile, type IChunkInfo, type IFile } from "../file/IFile.js";
 import {
     appendPiecesToChunk,
     assembleLogicalChunk,
+    canonicalizeChunkLocators,
     chunkProviderId,
     evenPieceSizes,
     flattenFileChunks,
     hasCompleteCopy,
     heldBytes,
+    locatorFor,
+    nativeIdOfLocator,
     piecesForProvider,
     piecesOfChunk,
-    type IChunkRef,
+    providerOfLocator,
     type IPhysicalChunk,
 } from "./chunkModel.js";
 import Log from "../Log.js";
@@ -27,7 +29,7 @@ export type ProviderMode = "single" | "nas" | "parallel";
 
 /** One real provider taking part in a composite group, with its own settings. */
 export interface CompositeProviderEntryConfig {
-    /** Must match `provider.providerId`. Stored in chunk references and the index. */
+    /** Must match `provider.providerId`; encoded as the `<id>:` prefix of stored chunk locators. */
     id: string;
     provider: BaseProvider;
     mode: ProviderMode;
@@ -133,6 +135,11 @@ export default class CompositeProvider extends BaseProvider {
                 throw new Error("CompositeProvider: duplicate provider id " + entry.id);
             }
             seen.add(entry.id);
+            if (!entry.id || entry.id.includes(":")) {
+                // Stored chunk locators encode the provider as a "<providerId>:" prefix, so a
+                // colon in the id itself would make the encoding ambiguous.
+                throw new Error("CompositeProvider: provider id '" + entry.id + "' must be non-empty and contain no ':'");
+            }
             if (entry.provider.providerId !== entry.id) {
                 throw new Error(
                     "CompositeProvider: entry id " + entry.id + " does not match provider.providerId " +
@@ -252,58 +259,60 @@ export default class CompositeProvider extends BaseProvider {
     /* Pins and deletion routing                                                                 */
     /* ----------------------------------------------------------------------------------------- */
 
-    private entryForRef(ref: string | IChunkRef | IDelayedDeletionEntry): RuntimeEntry {
-        const id = typeof ref === "string"
-            ? this.defaultProviderId
-            : ("message" in ref ? (ref.providerId ?? this.defaultProviderId) : (ref.providerId || this.defaultProviderId));
-        return this.entryFor(id) ?? this.entries[0];
+    /**
+     * The member holding a stored-form locator: the provider encoded in its `<providerId>:`
+     * prefix, or the default provider for a bare locator. Members only ever receive the native
+     * part after the prefix (see {@link nativeIdOfLocator}).
+     */
+    private entryForRef(ref: string): RuntimeEntry {
+        return this.entryFor(providerOfLocator(ref, this.defaultProviderId)) ?? this.entries[0];
     }
 
-    public override pinChunkMessages(ids: Iterable<string | IChunkRef>): void {
+    public override pinChunkMessages(ids: Iterable<string>): void {
         const byProvider = new Map<string, string[]>();
         for (const ref of ids) {
             const entry = this.entryForRef(ref);
-            const id = typeof ref === "string" ? ref : ref.id;
-            byProvider.set(entry.id, [...(byProvider.get(entry.id) ?? []), id]);
+            byProvider.set(entry.id, [...(byProvider.get(entry.id) ?? []), nativeIdOfLocator(ref)]);
         }
         for (const [id, memberIds] of byProvider) {
             this.entryFor(id)!.provider.pinChunkMessages(memberIds);
         }
     }
 
-    public override unpinChunkMessages(ids: Iterable<string | IChunkRef>): void {
+    public override unpinChunkMessages(ids: Iterable<string>): void {
         const byProvider = new Map<string, string[]>();
         for (const ref of ids) {
             const entry = this.entryForRef(ref);
-            const id = typeof ref === "string" ? ref : ref.id;
-            byProvider.set(entry.id, [...(byProvider.get(entry.id) ?? []), id]);
+            byProvider.set(entry.id, [...(byProvider.get(entry.id) ?? []), nativeIdOfLocator(ref)]);
         }
         for (const [id, memberIds] of byProvider) {
             this.entryFor(id)!.provider.unpinChunkMessages(memberIds);
         }
     }
 
-    public override isChunkPinned(id: string | IChunkRef | IDelayedDeletionEntry): boolean {
-        return this.entryForRef(id).provider.isChunkPinned(id as never);
+    public override isChunkPinned(id: string): boolean {
+        return this.entryForRef(id).provider.isChunkPinned(nativeIdOfLocator(id));
     }
 
     public override get pinnedChunkCount(): number {
         return this.entries.reduce((sum, entry) => sum + entry.provider.pinnedChunkCount, 0);
     }
 
-    public override addToDeletionQueue(info: IDelayedDeletionEntry[]): void {
-        const byProvider = new Map<string, IDelayedDeletionEntry[]>();
-        for (const entry of info) {
-            const target = this.entryForRef(entry);
-            byProvider.set(target.id, [...(byProvider.get(target.id) ?? []), entry]);
+    public override addToDeletionQueue(info: string[]): void {
+        const byProvider = new Map<string, string[]>();
+        for (const locator of info) {
+            const target = this.entryForRef(locator);
+            byProvider.set(target.id, [...(byProvider.get(target.id) ?? []), nativeIdOfLocator(locator)]);
         }
         for (const [id, entries] of byProvider) {
             this.entryFor(id)!.provider.addToDeletionQueue(entries);
         }
     }
 
-    public override get deletionQueue(): IDelayedDeletionEntry[] {
-        return this.entries.flatMap((entry) => entry.provider.deletionQueue);
+    /** Stored-form locators across all members (member-native ids re-encoded with their prefix). */
+    public override get deletionQueue(): string[] {
+        return this.entries.flatMap((entry) =>
+            entry.provider.deletionQueue.map((nativeId) => locatorFor(entry.id, nativeId, this.defaultProviderId)));
     }
 
     public override async processDeletionQueue(): Promise<void> {
@@ -340,14 +349,21 @@ export default class CompositeProvider extends BaseProvider {
             return { pieces: [], error };
         }
         activeStreams?.add(stream);
+        // The member recorded native ids on the shadow file; re-encode them in stored form
+        // (prefixed with this member's id unless it is the group's default provider).
+        const storedPieces = (): IPhysicalChunk[] =>
+            flattenFileChunks(shadow, entry.id).map((piece) => ({
+                id: locatorFor(entry.id, nativeIdOfLocator(piece.id), this.defaultProviderId),
+                size: piece.size,
+            }));
         try {
             await pipeline(Readable.from([bytes]), stream);
             this.recordProviderSuccess(entry.id);
-            return { pieces: flattenFileChunks(shadow, entry.id) };
+            return { pieces: storedPieces() };
         } catch (err) {
             const error = err instanceof Error ? err : new Error(String(err));
             this.recordProviderFailure(entry.id, error);
-            return { pieces: flattenFileChunks(shadow, entry.id), error };
+            return { pieces: storedPieces(), error };
         } finally {
             activeStreams?.delete(stream);
         }
@@ -406,9 +422,7 @@ export default class CompositeProvider extends BaseProvider {
         const entry = this.entries[0];
         const stream = await entry.provider.createRawWriteStream(file);
         stream.once("finish", () => {
-            for (const chunk of file.chunks) {
-                chunk.providerId ??= entry.id;
-            }
+            canonicalizeChunkLocators(file.chunks, entry.id, this.defaultProviderId);
             this.recordProviderSuccess(entry.id);
         });
         stream.once("error", (err) => this.recordProviderFailure(entry.id, err instanceof Error ? err : new Error(String(err))));
@@ -421,7 +435,7 @@ export default class CompositeProvider extends BaseProvider {
             if (!result) {
                 continue;
             }
-            const assembled = assembleLogicalChunk(result.size, result.perProvider, this.providerIds);
+            const assembled = assembleLogicalChunk(result.size, result.perProvider, this.providerIds, this.defaultProviderId);
             if (assembled) {
                 chunks.push(assembled);
             }
@@ -641,10 +655,9 @@ export default class CompositeProvider extends BaseProvider {
                 if (result.error || result.pieces.reduce((sum, piece) => sum + piece.size, 0) < task.bytes.length) {
                     // Abandoned pieces must not leak: queue them for deletion on the member that got them.
                     if (result.pieces.length > 0) {
-                        entry.provider.addToDeletionQueue(result.pieces.map((piece) => ({
-                            message: piece.id,
-                            providerId: entry.id,
-                        })));
+                        entry.provider.addToDeletionQueue(
+                            result.pieces.map((piece) => nativeIdOfLocator(piece.id)),
+                        );
                     }
                     task.attempted.add(entry.id);
                     if (!aborted) {
@@ -806,7 +819,7 @@ export default class CompositeProvider extends BaseProvider {
                 const pseudoFile: IFile = {
                     name: "chunk",
                     size: pieces.reduce((sum, piece) => sum + piece.size, 0),
-                    chunks: pieces.map((piece) => ({ id: piece.id, size: piece.size, providerId: piece.providerId })),
+                    chunks: pieces.map((piece) => ({ id: nativeIdOfLocator(piece.id), size: piece.size })),
                     created: new Date(),
                     modified: new Date(),
                     iv: new Uint8Array(0),
@@ -856,8 +869,14 @@ export default class CompositeProvider extends BaseProvider {
     }
 
     public override async createRawReadStream(file: IFile, range?: IByteRange): Promise<Readable> {
-        if (this.mode === "single" && !(file.chunks[0]?.subChunks?.length || file.chunks.some((chunk) => chunk.providerId && chunk.providerId !== this.entries[0].id))) {
-            return this.entries[0].provider.createRawReadStream(file, range);
+        if (this.mode === "single" && !(file.chunks[0]?.subChunks?.length || file.chunks.some((chunk) => chunkProviderId(chunk, this.defaultProviderId) !== this.entries[0].id))) {
+            // Delegate unchanged apart from the locator form: the member addresses pieces by
+            // their native ids, so strip any "<providerId>:" prefix before handing the file over.
+            const nativeFile: IFile = {
+                ...file,
+                chunks: file.chunks.map((chunk) => ({ id: nativeIdOfLocator(chunk.id), size: chunk.size })),
+            };
+            return this.entries[0].provider.createRawReadStream(nativeFile, range);
         }
         const self = this;
         async function* generate(): AsyncGenerator<Buffer> {
@@ -938,7 +957,7 @@ export default class CompositeProvider extends BaseProvider {
     public providerIdsHolding(file: IFile): string[] {
         const ids = new Set<string>();
         for (const piece of flattenFileChunks(file, this.defaultProviderId)) {
-            ids.add(piece.providerId);
+            ids.add(providerOfLocator(piece.id, this.defaultProviderId));
         }
         return [...ids];
     }

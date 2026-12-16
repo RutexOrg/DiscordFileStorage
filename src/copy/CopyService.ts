@@ -6,7 +6,7 @@ import { pipeline } from "stream/promises";
 import VolumeEx from "../file/VolumeEx.js";
 import { IFile } from "../file/IFile.js";
 import BaseProvider from "../provider/BaseProvider.js";
-import { chunkRefsOf, type IChunkRef } from "../provider/chunkModel.js";
+import { chunkRefsOf } from "../provider/chunkModel.js";
 import Log from "../Log.js";
 import StagingArea from "../staging/StagingArea.js";
 import StagedUpload from "../staging/StagedUpload.js";
@@ -69,8 +69,8 @@ interface IFileCopyJob {
     live?: IUploadSession;
     declaredSize: number | null;
     encrypted: boolean;
-    /** Physical pieces pinned in their providers until the source has been read completely. */
-    pinnedRefs: IChunkRef[];
+    /** Stored-form locators of the physical pieces pinned until the source has been read completely. */
+    pinnedRefs: string[];
 }
 
 /**

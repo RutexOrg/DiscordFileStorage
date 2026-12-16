@@ -1,7 +1,10 @@
 import { randomUUID } from "crypto";
+import os from "os";
 import { DiFSIndexLockedError, type DiFSIndexLease, type DiFSIndexLock, type DiFSIndexLockInfo, type DiFSIndexLockOptions } from "./DiFSIndexLock.js";
 import {
+    diFSMetadataLockStampMs,
     isDiFSMetadataLockFresh,
+    isDiFSMetadataLockLocallyDead,
     parseDiFSMetadataLock,
     withDiFSIndexLockLine,
     type DiFSMetadataLockRecord,
@@ -15,9 +18,12 @@ export interface IDiscordDiFSIndexLockHost {
 }
 
 export interface DiscordDiFSIndexLockOptions {
-    /** Content-only heartbeat edit cadence. Default 20s. */
+    /** Content-only heartbeat edit cadence. Default 5s (message edits are cheap; a short
+     *  cadence is what bounds how fast a dead owner is detected). */
     heartbeatMs?: number;
-    /** A lock older than this (by message editedAt) may be taken over. Default 90s. */
+    /** A lock whose heartbeat has not advanced for this long may be taken over. Default 15s,
+     *  i.e. three missed heartbeats. Clamped to at least 3x the heartbeat cadence so a live
+     *  owner between beats is never mistaken for a dead one. */
     staleMs?: number;
     /**
      * Pause between claiming the lock and verifying it still carries our token. This is what
@@ -41,27 +47,42 @@ function lockedError(record: DiFSMetadataLockRecord, info: DiFSIndexLockInfo): D
     );
 }
 
+type ForeignLockVerdict =
+    | { kind: "alive"; record: DiFSMetadataLockRecord }
+    | { kind: "stale" | "gone"; record: DiFSMetadataLockRecord | undefined };
+
 /**
  * Cross-host lease on one index, claimed inside the metadata message itself (see
  * DiFSMetadataLock): visible to every host the moment it fetches the message, no extra
  * messages, no shared filesystem. A graceful release removes only *our own* token line after
  * re-reading the message — if another host's token is there now, the content is left strictly
  * alone. A crashed owner is taken over once its heartbeat goes stale.
+ *
+ * Dead-owner detection is built around the heartbeat, not the refusal: a challenger that
+ * finds a fresh foreign token *watches* it instead of failing on the spot. Heartbeats keep
+ * landing (owner alive) → refuse within one heartbeat interval. Nothing advances for the
+ * stale window (owner crashed/killed, network-wedged) → take over in the same boot attempt,
+ * no manual retry. Two accelerators make the common cases instant: a graceful release
+ * removes the line (claim immediately), and a same-host record whose pid is provably dead
+ * is stale on sight regardless of its last heartbeat's age.
  */
 export default class DiscordDiFSIndexLock implements DiFSIndexLock {
     private readonly heartbeatMs: number;
     private readonly staleMs: number;
     private readonly settleMs: number;
     private readonly claimAttempts: number;
+    /** Watch-loop poll cadence: stale/15 bounds dead-detection overshoot to ~7% of the window. */
+    private readonly pollMs: number;
 
     constructor(
         private readonly host: IDiscordDiFSIndexLockHost,
         options: DiscordDiFSIndexLockOptions = {},
     ) {
-        this.heartbeatMs = options.heartbeatMs ?? 20_000;
-        this.staleMs = options.staleMs ?? 90_000;
+        this.heartbeatMs = options.heartbeatMs ?? 5_000;
+        this.staleMs = Math.max(options.staleMs ?? 15_000, this.heartbeatMs * 3);
         this.settleMs = options.settleMs ?? 1500;
         this.claimAttempts = options.claimAttempts ?? 6;
+        this.pollMs = Math.min(1000, Math.max(5, Math.floor(this.staleMs / 15)));
     }
 
     public async acquire(info: DiFSIndexLockInfo, options: DiFSIndexLockOptions): Promise<DiFSIndexLease> {
@@ -79,26 +100,52 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
         for (let attempt = 0; attempt < this.claimAttempts; attempt++) {
             const current = await this.host.readMetadataContent();
             const parsed = parseDiFSMetadataLock(current.content);
-            if (parsed && parsed.token !== token && isDiFSMetadataLockFresh(parsed, current.editedAt, Date.now(), this.staleMs)) {
-                throw lockedError(parsed, info);
-            }
-            if (parsed && parsed.token === token) {
+            if (parsed?.token === token) {
                 return this.startLease(parsed);
             }
 
-            const now = new Date().toISOString();
+            let claimContent = current.content;
+            if (parsed && isDiFSMetadataLockFresh(parsed, current.editedAt, Date.now(), this.staleMs)) {
+                const verdict = await this.watchForeignLock(token, parsed, current.editedAt);
+                if (verdict.kind === "alive") {
+                    throw lockedError(verdict.record, info);
+                }
+                Log.info(
+                    "[DiscordDiFSIndexLock]",
+                    verdict.kind === "gone"
+                        ? "Index lock released by its owner, claiming it"
+                        : "Previous index lock owner stopped heartbeating (last heartbeat " +
+                          (verdict.record?.heartbeatAt ?? "unknown") + "), taking over the index lock",
+                );
+                // Re-read so the claim edit builds on the newest content, not the snapshot
+                // taken before the watch. A *different* fresh owner may have appeared
+                // meanwhile — the next iteration watches it.
+                const refreshed = await this.host.readMetadataContent();
+                const refreshedParsed = parseDiFSMetadataLock(refreshed.content);
+                if (refreshedParsed?.token === token) {
+                    return this.startLease(refreshedParsed);
+                }
+                if (refreshedParsed && refreshedParsed.token !== parsed.token
+                    && isDiFSMetadataLockFresh(refreshedParsed, refreshed.editedAt, Date.now(), this.staleMs)) {
+                    continue;
+                }
+                claimContent = refreshed.content;
+            }
+
             const record: DiFSMetadataLockRecord = {
                 token,
-                heartbeatAt: now,
+                heartbeatAt: new Date().toISOString(),
+                pid: process.pid,
+                host: os.hostname(),
             };
-            await this.host.editMetadataContent(withDiFSIndexLockLine(current.content, record));
+            await this.host.editMetadataContent(withDiFSIndexLockLine(claimContent, record));
 
             if (this.settleMs > 0) {
                 await sleep(this.settleMs);
             }
             // Verify by polling: one read can miss the claim (read-after-write lag) or catch the
-            // brief moment before a competing claim lands. A surviving *fresh foreign* token is a
-            // definitive loss and refuses immediately; a vanished/stale line retries the claim.
+            // brief moment before a competing claim lands. A surviving *alive* foreign token is
+            // a definitive loss and refuses; a vanished/stale/non-advancing line retries the claim.
             const pollPauseMs = this.settleMs > 0 ? Math.max(100, Math.floor(this.settleMs / 2)) : 0;
             for (let poll = 0; poll < 3; poll++) {
                 const verify = await this.host.readMetadataContent();
@@ -107,7 +154,14 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
                     return this.startLease(record);
                 }
                 if (verified && isDiFSMetadataLockFresh(verified, verify.editedAt, Date.now(), this.staleMs)) {
-                    throw lockedError(verified, info);
+                    const verdict = await this.watchForeignLock(token, verified, verify.editedAt);
+                    if (verdict.kind === "alive") {
+                        throw lockedError(verdict.record, info);
+                    }
+                    lastObserved = verdict.kind === "gone"
+                        ? "no lock line"
+                        : "stale lock (heartbeat " + (verdict.record?.heartbeatAt ?? "unknown") + ")";
+                    break;
                 }
                 lastObserved = verified
                     ? "stale lock (heartbeat " + verified.heartbeatAt + ")"
@@ -132,12 +186,87 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
         );
     }
 
+    /**
+     * Watches a foreign lock until it can be classified, polling the message instead of
+     * deciding from a single snapshot:
+     * - `alive`: the stamp (editedAt or heartbeatAt) advanced — the owner demonstrably
+     *   heartbeats/saves, so refuse. This is the normal second-writer path and it resolves
+     *   within one heartbeat interval of starting to watch.
+     * - `stale`: nothing advanced for the whole stale window (bounded both by the stamp's
+     *   own age and by wall-clock since the watch started, so a future-skewed heartbeat
+     *   timestamp from a skewed owner clock cannot pin the lock forever).
+     * - `gone`: the line vanished (graceful release) or became ours.
+     * A same-host record with a provably dead pid is `stale` on sight. A token change
+     * mid-watch restarts tracking on the new owner — its own heartbeat then decides.
+     */
+    private async watchForeignLock(
+        ourToken: string,
+        firstRecord: DiFSMetadataLockRecord,
+        firstEditedAt: number | null,
+    ): Promise<ForeignLockVerdict> {
+        if (isDiFSMetadataLockLocallyDead(firstRecord, os.hostname())) {
+            return { kind: "stale", record: firstRecord };
+        }
+        let tracked: DiFSMetadataLockRecord = firstRecord;
+        let trackedStamp = diFSMetadataLockStampMs(firstRecord, firstEditedAt);
+        let stampDeadline = Number.isFinite(trackedStamp) ? trackedStamp + this.staleMs : Number.POSITIVE_INFINITY;
+        let noAdvanceDeadline = Date.now() + this.staleMs;
+
+        for (;;) {
+            const now = Date.now();
+            if (now >= stampDeadline || now >= noAdvanceDeadline) {
+                return { kind: "stale", record: tracked };
+            }
+            await sleep(this.pollMs);
+
+            let current: { content: string; editedAt: number | null };
+            try {
+                current = await this.host.readMetadataContent();
+            } catch {
+                // Transient read failure: keep watching until a deadline expires; the claim
+                // edit that follows a stale verdict surfaces a real connectivity problem.
+                continue;
+            }
+            const parsed = parseDiFSMetadataLock(current.content);
+            if (!parsed || parsed.token === ourToken) {
+                return { kind: "gone", record: parsed };
+            }
+            if (parsed.token !== tracked.token) {
+                if (isDiFSMetadataLockLocallyDead(parsed, os.hostname())) {
+                    return { kind: "stale", record: parsed };
+                }
+                tracked = parsed;
+                trackedStamp = diFSMetadataLockStampMs(parsed, current.editedAt);
+                stampDeadline = Number.isFinite(trackedStamp) ? trackedStamp + this.staleMs : Number.POSITIVE_INFINITY;
+                noAdvanceDeadline = Date.now() + this.staleMs;
+                continue;
+            }
+            const stamp = diFSMetadataLockStampMs(parsed, current.editedAt);
+            if (parsed.heartbeatAt !== tracked.heartbeatAt || stamp !== trackedStamp) {
+                return { kind: "alive", record: parsed };
+            }
+        }
+    }
+
     private startLease(initialRecord: DiFSMetadataLockRecord): DiFSIndexLease {
         const state = {
             record: initialRecord,
             lost: false,
             released: false,
             timer: undefined as NodeJS.Timeout | undefined,
+            // Serializes every content edit this lease makes (heartbeat and release removal),
+            // so the two can never interleave: a heartbeat already queued when release()
+            // starts either completes before the removal edit lands, or runs after the
+            // released flag is set and does nothing. Without this a heartbeat read taken
+            // before the removal could edit afterwards and resurrect a fresh zombie lock
+            // line owned by a process that is already gone.
+            chain: Promise.resolve() as Promise<void>,
+        };
+
+        const enqueueEdit = (op: () => Promise<void>): Promise<void> => {
+            const run = state.chain.then(op, op);
+            state.chain = run.then(() => undefined, () => undefined);
+            return run;
         };
 
         const markLost = (): void => {
@@ -190,6 +319,8 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
                 // Token cleanup, exactly once, and only ever our own token: re-read first and
                 // touch the content solely when it still carries our token. If the lock was
                 // taken over (or already released), another owner's line stays untouched.
+                // The released flag flips synchronously and queued heartbeats run through the
+                // same edit chain, so no in-flight heartbeat can resurrect the removed line.
                 if (state.released) {
                     return;
                 }
@@ -198,25 +329,27 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
                     clearInterval(state.timer);
                     state.timer = undefined;
                 }
-                if (state.lost) {
-                    return;
-                }
-                try {
-                    const current = await this.host.readMetadataContent();
-                    const parsed = parseDiFSMetadataLock(current.content);
-                    if (parsed?.token === state.record.token) {
-                        await this.host.editMetadataContent(withDiFSIndexLockLine(current.content, null));
-                        Log.info("[DiscordDiFSIndexLock]", "Index lock released (token removed from the metadata message)");
+                await enqueueEdit(async () => {
+                    if (state.lost) {
+                        return;
                     }
-                } catch (err) {
-                    // Best effort: a failed release edit leaves a stale lock that the next
-                    // writer takes over after the heartbeat timeout.
-                    Log.error("[DiscordDiFSIndexLock]", "Failed to remove the index lock token on release", err);
-                }
+                    try {
+                        const current = await this.host.readMetadataContent();
+                        const parsed = parseDiFSMetadataLock(current.content);
+                        if (parsed?.token === state.record.token) {
+                            await this.host.editMetadataContent(withDiFSIndexLockLine(current.content, null));
+                            Log.info("[DiscordDiFSIndexLock]", "Index lock released (token removed from the metadata message)");
+                        }
+                    } catch (err) {
+                        // Best effort: a failed release edit leaves a stale lock that the next
+                        // writer takes over once the heartbeat stops advancing.
+                        Log.error("[DiscordDiFSIndexLock]", "Failed to remove the index lock token on release", err);
+                    }
+                }).catch(() => undefined);
             },
         };
 
-        const heartbeat = async (): Promise<void> => {
+        const heartbeat = (): Promise<void> => enqueueEdit(async () => {
             if (state.released || state.lost) {
                 return;
             }
@@ -228,11 +361,14 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
                     return;
                 }
                 state.record = { ...parsed, heartbeatAt: new Date().toISOString() };
+                if (state.released || state.lost) {
+                    return;
+                }
                 await this.host.editMetadataContent(withDiFSIndexLockLine(current.content, state.record));
             } catch (err) {
                 Log.info("[DiscordDiFSIndexLock]", "Index lock heartbeat failed, will retry:", err instanceof Error ? err.message : String(err));
             }
-        };
+        }).catch(() => undefined);
         state.timer = setInterval(() => void heartbeat(), this.heartbeatMs);
         state.timer.unref?.();
 

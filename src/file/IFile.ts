@@ -38,8 +38,11 @@ export interface ICopyRepairState {
 
 export interface IChunkInfo {
     /**
-     * Provider-native locator of the first physical piece of this chunk (Discord: message id).
-     * Opaque to the rest of the system: only the owning provider interprets it.
+     * Locator of the first physical piece of this chunk, encoding its provider: the bare
+     * provider-native id for the default provider (Discord: message id), or
+     * `<providerId>:<nativeId>` for any other provider (see `chunkModel`). Opaque to the rest of
+     * the system: only the owning provider interprets the native part. Older indexes may carry a
+     * separate `providerId` field instead — readers honour it and drop it on the next save.
      */
     id: string;
     /**
@@ -47,8 +50,6 @@ export interface IChunkInfo {
      * physical piece size; with subChunks it is the whole range they (together with `id`) cover.
      */
     size: number;
-    /** Provider that holds `id` (and pieces like it). Absent on legacy entries: the default provider. */
-    providerId?: string;
     /**
      * The remaining physical pieces covering this chunk's byte range, in stored order per provider:
      * further pieces of the same provider when it cuts the chunk smaller, and/or copies held by

@@ -221,10 +221,7 @@ export default class UploadService {
         if (pieces.length === 0) {
             return;
         }
-        provider.addToDeletionQueue(pieces.map((piece) => ({
-            message: piece.id,
-            providerId: piece.providerId,
-        })));
+        provider.addToDeletionQueue(pieces.map((piece) => piece.id));
     }
 
     /** HTTP status a plain-HTTP client should see for an upload error. */

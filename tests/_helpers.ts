@@ -285,7 +285,7 @@ export class FakeProvider extends BaseProvider {
 
     public async processDeletionQueue(): Promise<void> {
         while (this.deletionQueue.length > 0) {
-            this.deletedChunkIds.push(this.deletionQueue.shift()!.message);
+            this.deletedChunkIds.push(this.deletionQueue.shift()!);
         }
     }
 
@@ -342,7 +342,7 @@ export class FakeVolume {
             },
             onDiscardChunks: (chunks: IChunkInfo[]) => {
                 this.discarded.push(...chunks);
-                provider.addToDeletionQueue(chunks.map((chunk) => ({ message: chunk.id })));
+                provider.addToDeletionQueue(chunks.map((chunk) => chunk.id));
             },
         };
     }

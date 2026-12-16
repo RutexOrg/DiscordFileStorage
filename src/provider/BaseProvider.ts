@@ -9,7 +9,7 @@ import { scryptSync } from "crypto";
 import { createDecryptingStream, createRecordEncryptor, IRecordEncryptor } from "./FileCipher.js";
 
 import Log from "../Log";
-import type { IChunkRef } from "./chunkModel.js";
+
 
 /** AES-GCM tag bytes appended to every encryption record (the stored record is plaintext + this). */
 export const ENCRYPTION_RECORD_TAG_SIZE = 16;
@@ -21,17 +21,6 @@ export interface IStagedCipher {
     /** Turns the provider-ready staged stream back into plaintext for a local WebDAV GET. */
     decrypt(source: Readable): Readable;
 }
-export interface IDelayedDeletionEntry {
-    /**
-     * Provider-native locator of the piece to delete (a Discord message id, a Telegram id, …).
-     * The holding provider knows how to address it — no container/channel concept leaks into the
-     * shared contract.
-     */
-    message: string;
-    /** Which provider holds this piece. Absent = this provider (legacy callers). */
-    providerId?: string;
-}
-
 /**
  * An inclusive byte range. For {@link BaseProvider.createReadStream} the offsets are plaintext offsets;
  * for `createRawReadStream` they are offsets into the stored (possibly encrypted) byte stream.
@@ -59,7 +48,8 @@ export default abstract class BaseProvider {
     private readonly encryptPasswordValue: string;
     /** Whether new files written through this provider are encrypted. */
     protected readonly encryptionEnabled: boolean;
-    private fileDeletionQueue: Array<IDelayedDeletionEntry> = [];
+    /** Provider-native locators queued for paced deletion (in-memory only, never persisted). */
+    private fileDeletionQueue: string[] = [];
     /**
      * Provider chunk ids whose physical deletion is deferred because an in-flight reader (a server-side
      * copy, a download, a ZIP entry) is still reading them. Deleting the source (or overwriting it) while
@@ -69,7 +59,7 @@ export default abstract class BaseProvider {
      * only released when the count reaches zero.
      */
     private readonly pinnedChunkMessages = new Map<string, number>();
-    private deferredDeletions: Array<IDelayedDeletionEntry> = [];
+    private deferredDeletions: string[] = [];
     /**
      * Derived scrypt keys by salt. A file keeps one salt, so the same key is needed by its upload, later
      * downloads and server-side copies; caching it avoids paying for scrypt (and its transient ~16 MiB
@@ -96,16 +86,11 @@ export default abstract class BaseProvider {
     }
 
     /**
-     * Pin-map key for one physical piece. Keys are always provider-namespaced, so pieces of two
-     * providers can never collide even when their native ids look alike.
+     * Queues provider-native locators for paced deletion. The composite (when present) strips the
+     * `<providerId>:` prefix from stored-form locators before delegating here, so a member only
+     * ever sees its own native ids — no container/channel concept leaks into this contract.
      */
-    protected chunkPinKey(ref: string | IChunkRef): string {
-        return typeof ref === "string"
-            ? this._providerId + ":" + ref
-            : (ref.providerId || this._providerId) + ":" + ref.id;
-    }
-
-    public addToDeletionQueue(info: IDelayedDeletionEntry[]) {
+    public addToDeletionQueue(info: string[]) {
         for (const entry of info) {
             if (this.isChunkPinned(entry)) {
                 this.deferredDeletions.push(entry);
@@ -116,13 +101,8 @@ export default abstract class BaseProvider {
     }
 
     /** True while at least one reader still needs this chunk's bytes. */
-    public isChunkPinned(id: string | IChunkRef | IDelayedDeletionEntry): boolean {
-        const ref: IChunkRef = typeof id === "string"
-            ? { providerId: this._providerId, id }
-            : "message" in id
-                ? { providerId: id.providerId ?? this._providerId, id: id.message }
-                : { providerId: id.providerId || this._providerId, id: id.id };
-        return (this.pinnedChunkMessages.get(this.chunkPinKey(ref)) ?? 0) > 0;
+    public isChunkPinned(id: string): boolean {
+        return (this.pinnedChunkMessages.get(id) ?? 0) > 0;
     }
 
     /** Number of pieces currently pinned against deletion in this provider. */
@@ -131,13 +111,12 @@ export default abstract class BaseProvider {
     }
 
     /** Defers physical deletion of the given pieces until {@link unpinChunkMessages} releases them. */
-    public pinChunkMessages(ids: Iterable<string | IChunkRef>): void {
+    public pinChunkMessages(ids: Iterable<string>): void {
         for (const id of ids) {
-            const key = this.chunkPinKey(id);
-            this.pinnedChunkMessages.set(key, (this.pinnedChunkMessages.get(key) ?? 0) + 1);
+            this.pinnedChunkMessages.set(id, (this.pinnedChunkMessages.get(id) ?? 0) + 1);
         }
         // Entries queued just before the pin (a delete racing the copy start) are held back too.
-        const stillQueued: Array<IDelayedDeletionEntry> = [];
+        const stillQueued: string[] = [];
         for (const entry of this.fileDeletionQueue) {
             if (this.isChunkPinned(entry)) {
                 this.deferredDeletions.push(entry);
@@ -149,17 +128,16 @@ export default abstract class BaseProvider {
     }
 
     /** Releases one pin per piece; chunk deletions deferred by it move to the normal deletion queue at zero. */
-    public unpinChunkMessages(ids: Iterable<string | IChunkRef>): void {
+    public unpinChunkMessages(ids: Iterable<string>): void {
         for (const id of ids) {
-            const key = this.chunkPinKey(id);
-            const count = (this.pinnedChunkMessages.get(key) ?? 0) - 1;
+            const count = (this.pinnedChunkMessages.get(id) ?? 0) - 1;
             if (count > 0) {
-                this.pinnedChunkMessages.set(key, count);
+                this.pinnedChunkMessages.set(id, count);
             } else {
-                this.pinnedChunkMessages.delete(key);
+                this.pinnedChunkMessages.delete(id);
             }
         }
-        const stillDeferred: Array<IDelayedDeletionEntry> = [];
+        const stillDeferred: string[] = [];
         for (const entry of this.deferredDeletions) {
             if (this.isChunkPinned(entry)) {
                 stillDeferred.push(entry);
