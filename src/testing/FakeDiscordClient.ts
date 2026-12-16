@@ -17,7 +17,8 @@ import {
  * discord.js look-alike over a `FakeDiscord`. It offers exactly the surface DICloud uses, with the same method
  * names, the same real `Collection` class and the same call order, so `DICloudApp` runs unchanged:
  *
- *   client.login() -> emits "ready"; client.guilds.fetch(); guild.channels.fetch(); guild.channels.create();
+ *   client.login() -> emits "ready"; guild/channels are read from cache (guilds.cache,
+ *   guild.channels.cache), with guild.channels.fetch()/create() only as cache-miss fallbacks;
  *   channel.send({ files: [AttachmentBuilder] }); client.rest.post("/channels/:id/messages", { body });
  *   message.attachments.first().url; channel.messages.fetch(); channel.messages.delete(); message.edit();
  *   client.destroy().

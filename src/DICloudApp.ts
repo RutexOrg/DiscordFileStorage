@@ -91,7 +91,6 @@ export default class DICloudApp {
     private guildId: string;
     private metaChannelName: string;
     private filesChannelId: string;
-    private createChannels: Array<string>;
     private provider: BaseProvider;
 
     private encryptPassword;
@@ -124,6 +123,8 @@ export default class DICloudApp {
     private copies: CopyService;
     /** Boot/shutdown backups of the filesystem image on the real filesystem. */
     private snapshots: SnapshotStore;
+    /** Folder probing for the snapshot store, started in the constructor so it overlaps the Discord login. */
+    private readonly snapshotsReady: Promise<void>;
     /** Owns the loaded tree and serialized/debounced persistence of its image. */
     private metadataStore: DiFSMetadataStore;
     /** Protocol-agnostic filesystem core shared by every transport (WebDAV today, FTP later). */
@@ -141,6 +142,9 @@ export default class DICloudApp {
     /** How long `shutdown()` waits for uploads whose client is done but whose provider flush is still running. */
     private readonly shutdownGraceMs = 10_000;
 
+    /** Bound on waiting for our own guild's GUILD_CREATE after login (see waitForReady). */
+    private readonly guildReadyTimeoutMs = 3_000;
+
     private shutdownPromise?: Promise<void>;
     /** Set by `initCleanup()`: a read-only boot must not write the metadata back on shutdown. */
     private cleanupMode = false;
@@ -153,11 +157,6 @@ export default class DICloudApp {
             throw new Error("DICloud already running");
         }
         DICloudApp.instance = this;
-
-        this.createChannels = [
-            options.metaChannelName,
-            options.filesChannelName
-        ];
 
         this.metaChannelName = options.metaChannelName;
         this.filesChannelId = options.filesChannelName;
@@ -220,6 +219,10 @@ export default class DICloudApp {
             this.indexStore = new StubIndexStore(indexProviderId);
         }
         this.dfs = new DiFS(this);
+        // Probe the snapshot folders now: the caller still has the whole Discord login ahead of
+        // it, so this local work (mkdir/statfs per candidate) no longer sits on the boot path.
+        // init()/initCleanup() await the same promise where they used to call snapshots.init().
+        this.snapshotsReady = this.snapshots.init();
         if (this.provider instanceof CompositeProvider) {
             const composite = this.provider;
             this.repairService = new RepairService({
@@ -252,18 +255,58 @@ export default class DICloudApp {
         return this.filesChannel;
     }
 
+    /**
+     * Waits until boot may proceed: the client emitted `ready` (all guilds received) **or** our own
+     * guild became available with its channels cached — whichever comes first. Waiting for *all*
+     * guilds is wasted time when the bot sits in other, slow or unavailable guilds this process
+     * never uses; the timeout bounds the wait when neither happens (preload then REST-fetches the
+     * channel list, or reports the guild missing).
+     */
     public async waitForReady(): Promise<void> {
         // The client may already be ready (fast login, stand-in clients): `once` would then wait forever.
         if (this.discordClient.isReady()) {
             return;
         }
-        return new Promise((resolve, reject) => {
-            this.discordClient.once("ready", resolve as any);
+        const targetGuildReady = (): boolean => {
+            const guild = this.discordClient.guilds.cache.get(this.guildId);
+            return !!guild && (guild.available || guild.channels.cache.size > 0);
+        };
+        if (targetGuildReady()) {
+            return;
+        }
+        return new Promise((resolve) => {
+            let timer: NodeJS.Timeout | undefined;
+            const onReady = () => settle();
+            const onGuild = (guild: Guild) => {
+                if (guild.id === this.guildId && targetGuildReady()) {
+                    settle();
+                }
+            };
+            const settle = (): void => {
+                if (timer) {
+                    clearTimeout(timer);
+                }
+                this.discordClient.off("ready", onReady);
+                this.discordClient.off("guildCreate", onGuild);
+                this.discordClient.off("guildAvailable", onGuild);
+                resolve();
+            };
+            this.discordClient.once("ready", onReady);
+            this.discordClient.on("guildCreate", onGuild);
+            this.discordClient.on("guildAvailable", onGuild);
+            timer = setTimeout(settle, this.guildReadyTimeoutMs);
+            timer.unref?.();
+            // Re-check after attaching: the events may have fired between the checks above and now.
+            if (targetGuildReady() || this.discordClient.isReady()) {
+                settle();
+            }
         });
     }
 
     public async login(token: string): Promise<void> {
+        const startedAt = Date.now();
         await this.discordClient.login(token);
+        Log.info("Logged in in " + (Date.now() - startedAt) + " ms");
     }
 
     public async init() {
@@ -272,22 +315,27 @@ export default class DICloudApp {
         Log.info("Client authenticated...")
         const readOnlyRequested = this.allowReadIndexRequested;
         await this.preload(!readOnlyRequested);
-        await this.snapshots.init();
+        await this.snapshotsReady;
         // Locate before locking: for the Discord backend the lock claim lives in the metadata
-        // message's content, so a refused boot never downloads the index attachment at all.
+        // message's content, so locating first identifies the message the lease must claim.
         this.indexLocation = await this.indexStore.locateOrCreate({ createIfMissing: !readOnlyRequested });
+        // Start downloading the index image now so the transfer overlaps the lease claim (its
+        // settle pause included); a refused boot wastes one read-only download and nothing else.
+        // The claim edits only the message content, never the attachment being downloaded here.
+        const startedLoad = this.indexStore.load(this.indexLocation);
+        startedLoad.catch(() => undefined); // awaited below; this only prevents an unhandled rejection if the lease fails first
         this.installIndexLease(await this.indexStore.acquireLease(this.indexLocation, { allowReadIndex: readOnlyRequested }));
         if (this.indexReadOnly) {
             // Read-only index inspection (`--allow-read-index`): load only. No staging area (it
             // would clear the writer process's folder), no deletion ticker, no snapshot rotation
             // races with the writer, and saves are refused by the metadata store.
             this.cleanupMode = true;
-            await this.loadIndexFromStore();
+            await this.loadIndexFromStore(startedLoad);
             this.auditIndexAfterLoad();
             Log.info("DICloud initialized read-only, files loaded: ", Object.keys(this.fs.toJSON()).length);
             return;
         }
-        await this.loadIndexFromStore();
+        await this.loadIndexFromStore(startedLoad);
         this.auditIndexAfterLoad();
         this.backupFilesystemImage("boot");
         Log.info("DICloud initialized, files loaded: ", Object.keys(this.fs.toJSON()).length);
@@ -315,8 +363,8 @@ export default class DICloudApp {
     }
 
     /** Loads the index through the configured store and installs it in the metadata store. */
-    private async loadIndexFromStore(): Promise<void> {
-        const json = await this.indexStore.load(this.indexLocation);
+    private async loadIndexFromStore(startedLoad?: Promise<DirectoryJSON>): Promise<void> {
+        const json = await (startedLoad ?? this.indexStore.load(this.indexLocation));
         // Fold the intermediate locator format (bare id + providerId field) into canonical
         // stored-form locators before the image enters the JSON-backed volume; classic images
         // without the field pass through byte-identical.
@@ -404,12 +452,15 @@ export default class DICloudApp {
         await this.waitForReady();
         Log.info("Client authenticated...")
         await this.preload(false);
-        await this.snapshots.init();
+        await this.snapshotsReady;
         // Cleanup must not run against an index another process is writing (its in-flight
         // chunks would look orphaned) — unless it was asked for read-only inspection.
         this.indexLocation = await this.indexStore.locateOrCreate({ createIfMissing: false });
+        // As in init(): the index download overlaps the lease claim instead of following it.
+        const startedLoad = this.indexStore.load(this.indexLocation);
+        startedLoad.catch(() => undefined); // awaited below; prevents an unhandled rejection if the lease fails first
         this.installIndexLease(await this.indexStore.acquireLease(this.indexLocation, { allowReadIndex: this.allowReadIndexRequested }));
-        await this.loadIndexFromStore();
+        await this.loadIndexFromStore(startedLoad);
         this.auditIndexAfterLoad();
         if (!this.indexReadOnly) {
             this.backupFilesystemImage("boot");
@@ -423,46 +474,54 @@ export default class DICloudApp {
      * @param createMissingChannels create the metadata/files channels when they are absent (normal boot only).
      */
     private async preload(createMissingChannels = true) {
-        Log.info("Fetching guilds...");
-        await this.discordClient.guilds.fetch();
-
-        if (!this.discordClient.guilds.cache.has(this.guildId)) {
+        const startedAt = Date.now();
+        // No REST round trips on the happy path: with the Guilds intent the guild and its channels
+        // are already in cache from READY/GUILD_CREATE, which login waited for. (The old
+        // `guilds.fetch()` here hit GET /users/@me/guilds and discarded the result — the cache it
+        // then checked was populated by the gateway all along — and `guild.channels.fetch()`
+        // unconditionally re-downloaded every channel.) A cache miss below falls back to one
+        // authoritative REST fetch before anything is created, so duplicates are impossible.
+        const guild = this.discordClient.guilds.cache.get(this.guildId);
+        if (!guild) {
             printAndExit("Provided guild not found. Is the bot in the guild?");
         }
-
-        const guild = await this.discordClient.guilds.cache.get(this.guildId)?.fetch();
-        if (!guild) {
-            printAndExit("Failed to fetch guild: " + this.guildId);
-        }
         this.guild = guild!;
-        Log.info("Guild found: " + this.guild.name);
+        Log.info("Guild found: " + (this.guild.name ?? this.guild.id));
 
-        Log.info("Fetching channels...");
-        await this.guild.channels.fetch();
-        let channels = this.guild.channels.cache.filter(channel => channel.type == ChannelType.GuildText);
+        const findChannels = () => {
+            const channels = guild!.channels.cache.filter(channel => channel.type == ChannelType.GuildText);
+            return {
+                meta: channels.find(channel => channel.name == this.metaChannelName) as TextChannel | undefined,
+                files: channels.find(channel => channel.name == this.filesChannelId) as TextChannel | undefined,
+            };
+        };
+        let { meta: metaChannel, files: filesChannel } = findChannels();
+
+        if (!metaChannel || !filesChannel) {
+            Log.info("Channels not in cache, fetching from Discord...");
+            await guild!.channels.fetch();
+            ({ meta: metaChannel, files: filesChannel } = findChannels());
+        }
 
         if (createMissingChannels) {
-            let wasChannelCreated = false; // using for caching
-            for (const channel of this.createChannels) {
-                if (!channels.some(c => c.name == channel)) {
-                    Log.info("Creating channel: " + channel);
-                    await this.guild.channels.create({
-                        name: channel,
-                        type: ChannelType.GuildText,
-                    });
-                    wasChannelCreated = true;
-                }
+            if (!metaChannel) {
+                Log.info("Creating channel: " + this.metaChannelName);
+                metaChannel = await guild!.channels.create({
+                    name: this.metaChannelName,
+                    type: ChannelType.GuildText,
+                }) as TextChannel;
             }
-
-            // Caching again, because we created new ones
-            if(wasChannelCreated) {
-                await this.guild.channels.fetch();
-                channels = this.guild.channels.cache.filter(channel => channel.type == ChannelType.GuildText);
+            if (!filesChannel) {
+                Log.info("Creating channel: " + this.filesChannelId);
+                filesChannel = await guild!.channels.create({
+                    name: this.filesChannelId,
+                    type: ChannelType.GuildText,
+                }) as TextChannel;
             }
         }
 
-        this.metaChannel = channels.find(channel => channel.name == this.metaChannelName) as TextChannel
-        this.filesChannel = channels.find(channel => channel.name == this.filesChannelId) as TextChannel;
+        this.metaChannel = metaChannel as TextChannel;
+        this.filesChannel = filesChannel as TextChannel;
 
         if (!this.metaChannel) {
             printAndExit("Metadata channel not found: " + this.metaChannelName);
@@ -479,6 +538,7 @@ export default class DICloudApp {
                 this.tick();
             }, this.tickIntervalTime);
         }
+        Log.info("Preload took " + (Date.now() - startedAt) + " ms");
     }
 
     

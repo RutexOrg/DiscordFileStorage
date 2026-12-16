@@ -99,7 +99,10 @@ export default class DiscordIndexStore implements IndexStore {
 
     public async locateOrCreate(options: { createIfMissing?: boolean } = {}): Promise<unknown> {
         const createIfMissing = options.createIfMissing ?? true;
-        const messages = await fetchAllChannelMessages(this.deps.client, this.deps.getMetaChannel().id);
+        // Only 0 or 1 message is valid here, so fetching 2 distinguishes every case; paging
+        // through the whole channel (fetchAllChannelMessages) only wasted round trips on the
+        // way to the same "invalid amount" error.
+        const messages = [...(await this.deps.getMetaChannel().messages.fetch({ limit: 2 })).values()];
 
         if (messages.length === 0) {
             if (!createIfMissing) {

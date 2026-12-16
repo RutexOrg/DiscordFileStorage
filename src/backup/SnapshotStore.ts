@@ -71,12 +71,13 @@ export default class SnapshotStore {
         const candidates = configured
             ? [path.resolve(configured), ...this.defaultCandidates()]
             : this.defaultCandidates();
-        const probed: Array<{ directory: string; ramBacked: boolean }> = [];
-        for (const directory of candidates) {
-            if (await this.probe(directory)) {
-                probed.push({ directory, ramBacked: await isRamBacked(directory) });
-            }
-        }
+        // Candidates are independent folders: probe them concurrently (each probe writes its own
+        // uniquely-named test file), keeping the candidate order for the choice below.
+        const probed = (await Promise.all(candidates.map(async (directory) => {
+            return (await this.probe(directory))
+                ? { directory, ramBacked: await isRamBacked(directory) }
+                : undefined;
+        }))).filter((entry) => entry !== undefined);
         const chosen = configured && probed.some((p) => p.directory === path.resolve(configured))
             ? probed.find((p) => p.directory === path.resolve(configured))
             : probed.find((p) => !p.ramBacked) ?? probed[0];

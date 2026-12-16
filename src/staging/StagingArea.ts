@@ -134,10 +134,9 @@ export default class StagingArea {
      */
     private async findWritableDirectory(): Promise<string | null> {
         const candidates = uniqueDirectories([this.options.directory, ...this.options.fallbackDirectories]);
-        const probed: IStagingCandidate[] = [];
-        for (const candidate of candidates) {
-            probed.push(await this.probeCandidate(candidate));
-        }
+        // Probes are independent per folder (each writes its own uniquely-named test file):
+        // run them concurrently instead of serially, keeping the candidate order.
+        const probed = await Promise.all(candidates.map((candidate) => this.probeCandidate(candidate)));
 
         const { chosen, reason } = chooseStagingCandidate(probed, this.options.useRamFs);
         for (const candidate of probed) {

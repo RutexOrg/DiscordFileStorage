@@ -160,7 +160,15 @@ function bootPrecheck(params: IBootParams): IBootParamsParsed {
 
 
 export async function boot(data: IBootParams): Promise<DICloudApp> {
-    const client = new Client({ intents: [GatewayIntentBits.MessageContent] });
+    // Guilds intent: without it the gateway only sends unavailable-guild stubs in READY and the
+    // channel list has to be REST-fetched after login. With it, GUILD_CREATE (channels included)
+    // arrives during login and preload reads the cache. waitGuildTimeout caps how long `ready`
+    // waits for guilds that never arrive (unavailable in other guilds); DICloudApp falls back to
+    // a REST channel fetch on a cache miss, so a short cap cannot lose our own guild's channels.
+    const client = new Client({
+        intents: [GatewayIntentBits.Guilds, GatewayIntentBits.MessageContent],
+        waitGuildTimeout: 5_000,
+    });
     return bootWithClient(client, data);
 }
 
@@ -190,8 +198,11 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 
     const app = new DICloudApp({
         intents: [
+            GatewayIntentBits.Guilds,
             GatewayIntentBits.MessageContent,
         ],
+        // See boot(): bound the ready wait for never-arriving guilds; preload REST-fetches on a cache miss.
+        waitGuildTimeout: 5_000,
         filesChannelName: params.filesChannelName,
         metaChannelName: params.metaChannelName,
 
@@ -336,8 +347,6 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
             }
         });
 
-        Log.info("Web panel:", (params.enableHttps ? "https" : "http") + "://localhost:" + (app.getHttpPort() ?? params.webdavPort) + "/");
-
         // debug logging for requests and responses
         webdavServer.beforeRequest((arg, next) => {
             Log.info("[S] IN [" + arg.request.socket.remoteAddress + "] > " + arg.request.method + ", " + arg.request.url);
@@ -350,7 +359,27 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         });
 
         app.setWebdavServer(webdavServer);
-        Log.info("Looks like everything is ready.");
+        const baseUrl = (params.enableHttps ? "https" : "http") + "://localhost:" + (app.getHttpPort() ?? params.webdavPort);
+        // Same normalization registerWebPanel applies to HTTP_PATH: no dedicated mount (empty, or
+        // the WebDAV path itself) means rclone/curl use the root endpoint instead.
+        const httpMount = (params.httpPath ?? "http").replace(/^\/+|\/+$/g, "");
+        const httpUrl = httpMount && httpMount !== relativePath ? baseUrl + "/" + httpMount + "/" : baseUrl + "/";
+        Log.info([
+            "",
+            "╔═══════════════════════════════════════════╗",
+            "║ ██████╗ ███████╗ █████╗ ██████╗ ██╗   ██╗ ║",
+            "║ ██╔══██╗██╔════╝██╔══██╗██╔══██╗╚██╗ ██╔╝ ║",
+            "║ ██████╔╝█████╗  ███████║██║  ██║ ╚████╔╝  ║",
+            "║ ██╔══██╗██╔══╝  ██╔══██║██║  ██║  ╚██╔╝   ║",
+            "║ ██║  ██║███████╗██║  ██║██████╔╝   ██║    ║",
+            "║ ╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═════╝    ╚═╝    ║",
+            "╚═══════════════════════════════════════════╝",
+            "",
+            "Web panel:     " + baseUrl + "/",
+            "WebDAV:        " + baseUrl + "/" + relativePath,
+            "HTTP (rclone): " + httpUrl,
+            "",
+        ].join("\n"));
 
     }
 
@@ -383,6 +412,7 @@ export async function envBoot() {
     const encryptPassword = getEnv("ENCRYPT_PASS", "Encryption password; if set, files are stored encrypted", "string", "") as string;
 
     const saveTimeout = getEnv("SAVE_TIMEOUT", "Please set the SAVE_TIMEOUT to your save timeout in ms", "number", 2000) as number;
+    const indexLockSettleMs = getEnv("INDEX_LOCK_SETTLE_MS", "Pause in ms between claiming the Discord index lock and verifying it stuck; lower boots faster but weakens simultaneous-claim detection", "number", 1500) as number;
     const saveToDisk = getEnv("SAVE_TO_DISK", "Please set the SAVE_TO_DISK to true or false to enable saving to disk", "boolean", false) as boolean;
 
     const stagingEnabled = getEnv("STAGING_ENABLED", "Enable the local upload staging area", "boolean", true) as boolean;
@@ -414,6 +444,7 @@ export async function envBoot() {
         encryptPassword,
         saveTimeout,
         saveToDisk,
+        indexLockSettleMs,
         stagingDirectory,
         stagingEnabled,
         stagingUseRamFs,
