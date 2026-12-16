@@ -57,7 +57,7 @@ function referenceCiphertext(plain: Buffer, key: Uint8Array, iv: Uint8Array): Bu
 }
 
 async function encryptWithProvider(plain: Buffer, salt?: Uint8Array): Promise<{ ciphertext: Buffer; file: IFile }> {
-    const provider = new CollectingProvider({ getEncryptPassword: () => PASSWORD } as never);
+    const provider = new CollectingProvider({ password: PASSWORD }, "collecting");
     const iv = new Uint8Array(crypto.randomBytes(16));
     const file: IFile = {
         name: "format.bin",

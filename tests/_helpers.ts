@@ -146,7 +146,7 @@ export class FakeProvider extends BaseProvider {
     private idCounter = 0;
 
     constructor(chunkSize = FAKE_PROVIDER_CHUNK_SIZE, providerId = "fake") {
-        super(undefined as never, providerId);
+        super({ password: "" }, providerId);
         this.chunkSize = chunkSize;
     }
 
@@ -342,7 +342,7 @@ export class FakeVolume {
             },
             onDiscardChunks: (chunks: IChunkInfo[]) => {
                 this.discarded.push(...chunks);
-                provider.addToDeletionQueue(chunks.map((chunk) => ({ channel: "files", message: chunk.id })));
+                provider.addToDeletionQueue(chunks.map((chunk) => ({ message: chunk.id })));
             },
         };
     }
@@ -726,7 +726,12 @@ export function putSlowly(
 export async function flushDeletionQueue(app: DICloudApp): Promise<void> {
     const queue = app.getProvider().deletionQueue;
     while (queue.length > 0) {
+        const before = queue.length;
         await app.getProvider().processDeletionQueue();
+        if (queue.length === before) {
+            // The provider paces its own deletions (1/sec for Discord); wait for its next slot.
+            await sleep(1100);
+        }
     }
 }
 

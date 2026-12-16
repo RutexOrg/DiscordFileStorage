@@ -71,7 +71,7 @@ test("chunk pins are reference-counted: deletion stays deferred until the last r
 
         provider.pinChunkMessages([chunkId]);
         provider.pinChunkMessages([chunkId]);
-        provider.addToDeletionQueue([{ channel: t.app.getFilesChannel().id, message: chunkId }]);
+        provider.addToDeletionQueue([{ message: chunkId }]);
         await flushDeletionQueue(t.app);
         assert.ok(filesChannelMessages(t.discord).includes(chunkId), "deferred at two pins");
 
@@ -236,8 +236,7 @@ function fakeMetadataHost(initialContent: string, editedAt: number = Date.now())
 }
 
 function lockRecord(overrides: Partial<DiFSMetadataLockRecord> = {}): DiFSMetadataLockRecord {
-    const now = new Date().toISOString();
-    return { v: 1, token: "token-1", host: "other-host", pid: 4242, startedAt: now, heartbeatAt: now, ...overrides };
+    return { token: "token-1", heartbeatAt: new Date().toISOString(), ...overrides };
 }
 
 test("the di-lock line round-trips through parse/insert/replace/remove without touching other lines", async () => {
@@ -245,6 +244,12 @@ test("the di-lock line round-trips through parse/insert/replace/remove without t
     const record = lockRecord();
     const withLock = withDiFSIndexLockLine(content, record);
     assert.equal(parseDiFSMetadataLock(withLock), record);
+    // The written line carries only token + heartbeatAt — no v/host/pid/startedAt junk.
+    const lockLine = withLock.split("\n").find((line) => line.startsWith("di-lock:"))!;
+    assert.equal(Object.keys(JSON.parse(lockLine.slice("di-lock:".length).trim())), ["token", "heartbeatAt"]);
+    // A legacy line with the old junk fields still parses (extras ignored).
+    const legacy = 'DiscordFS Metadata ✔\ndi-lock: {"v":1,"token":"old-token","host":"h","pid":4242,"startedAt":"2026-01-01T00:00:00.000Z","heartbeatAt":"2026-01-01T00:00:00.000Z"}';
+    assert.equal(parseDiFSMetadataLock(legacy), { token: "old-token", heartbeatAt: "2026-01-01T00:00:00.000Z" });
     assert.ok(withLock.includes("Last saved: someday") && withLock.includes("Hash: (abc)"), "other lines preserved");
 
     const replaced = withDiFSIndexLockLine(withLock, lockRecord({ token: "token-2" }));
@@ -273,7 +278,7 @@ test("Discord lock: claim, refusal of a second writer, read lease, and release r
         refused = err;
     }
     assert.ok(refused instanceof DiFSIndexLockedError, "second writer refused: " + String(refused));
-    assert.is((refused as DiFSIndexLockedError).ownerPid, process.pid);
+    assert.not.ok(String(refused).includes("pid"), "refusal carries no pid/host diagnostics");
 
     const reader = await lock.acquire(info, { allowReadIndex: true });
     assert.is(reader.mode, "read");
@@ -362,4 +367,25 @@ test("the running app carries its lock token in the metadata message and removes
     const afterContent = [...messages.values()][0].content;
     assert.is(parseDiFSMetadataLock(afterContent), undefined, "shutdown cleanup removed the token line");
     assert.ok(afterContent.includes("DiscordFS Metadata"), "the metadata message itself is intact after cleanup");
+});
+
+test("Discord lock: a claim overwritten by a legacy saver (no lock line) retries and eventually sticks", async () => {
+    const fake = fakeMetadataHost("DiscordFS Metadata ✔");
+    let edits = 0;
+    const host = {
+        readMetadataContent: fake.host.readMetadataContent,
+        editMetadataContent: async (content: string) => {
+            edits++;
+            // The first claim is overwritten by a legacy process saving the index without a
+            // lock line; subsequent claims stick.
+            fake.state.content = edits === 1 ? withDiFSIndexLockLine(content, null) : content;
+            fake.state.editedAt = Date.now();
+        },
+    };
+    const lock = new DiscordDiFSIndexLock(host, { settleMs: 0, heartbeatMs: 60_000 });
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    assert.is(lease.mode, "write");
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId);
+    assert.ok(edits >= 2, "the claim was retried after vanishing");
+    await lease.release();
 });

@@ -22,7 +22,7 @@ import { LocalFileIndexStore, StubIndexStore, UnsupportedIndexStoreError } from 
 import { bootWithClient } from "../bootloader.js";
 import { createFakeDiscordClient } from "../src/testing/FakeDiscordClient.js";
 
-const stubApp = { getEncryptPassword: () => "group-test-password", shouldEncryptFiles: () => false } as never;
+const stubApp = { password: "group-test-password" };
 
 function composite(defs: Array<{ id: string; size: number; mode: "single" | "nas" | "parallel"; failWrites?: number; retryMs?: number }>) {
     const providers = new Map<string, FakeProvider>();

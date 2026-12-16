@@ -211,15 +211,20 @@ async function main(): Promise<void> {
         },
     };
 
-    const channel = { id: "files-channel" };
-
-    const app = {
-        getEncryptPassword: () => "provider-memory-probe",
-        shouldEncryptFiles: () => encrypt,
-        getFilesChannel: () => channel,
-        getDiscordClient: () => ({ channels: { cache: new Map() }, rest: fakeRest }),
+    // The provider builds its own transport from the client + channel supplier, exactly as in
+    // production; the fake client/channel below stand in for discord.js.
+    const fakeChannel = {
+        id: "files-channel",
+        messages: {
+            fetch: async () => { throw new Error("Probe: downloads are not exercised"); },
+            delete: async () => undefined,
+        },
     };
-    const provider = new DiscordFileProvider(app as never);
+    const provider = new DiscordFileProvider(
+        { rest: fakeRest } as never,
+        () => fakeChannel as never,
+        { password: "provider-memory-probe", enabled: encrypt },
+    );
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "dicloud-provider-memory-"));
     const area = new StagingArea(
         { directory, fallbackDirectories: [], readBlockSize: MiB, flushRetryDelayMs: 10, idleTimeoutMs: 0 },
