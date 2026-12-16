@@ -2,12 +2,18 @@ import path from "path";
 import BaseProvider, { type IByteRange } from "./BaseProvider.js";
 import HttpStreamPool from '../HttpStreamPool.js';
 
-import { TextChannel } from "discord.js";
+import { TextChannel, type Client } from "discord.js";
 import { Writable, Readable } from "stream";
 import { truncate } from "../helper/utils.js";
 import { IFile } from "../file/IFile.js";
 import { createMultipartEnvelope } from "./MultipartBody.js";
-import type DICloudApp from "../DICloudApp.js";
+import type { IProviderHost } from "./BaseProvider.js";
+
+/** The narrow host port the Discord provider needs; `DICloudApp` satisfies it structurally. */
+export interface IDiscordProviderHost extends IProviderHost {
+    getDiscordClient(): Client;
+    getFilesChannel(): TextChannel;
+}
 
 import Log from "../Log.js";
 
@@ -20,12 +26,17 @@ export default class DiscordFileProvider extends BaseProvider {
     /** Plaintext bytes per provider chunk (and per encryption record). Defaults to the Discord limit; tests use smaller values. */
     private readonly chunkSize: number;
 
-    constructor(app: DICloudApp, chunkSize: number = MAX_CHUNK_SIZE) {
-        super(app);
+    constructor(app: IDiscordProviderHost, chunkSize: number = MAX_CHUNK_SIZE) {
+        super(app, "discord");
         if (!Number.isInteger(chunkSize) || chunkSize <= ENCRYPTION_OVERHEAD) {
             throw new Error("Invalid provider chunk size: " + chunkSize);
         }
         this.chunkSize = chunkSize;
+    }
+
+    /** This provider's narrow host port (the app narrowed to what Discord storage needs). */
+    private get discordHost(): IDiscordProviderHost {
+        return this.client as IDiscordProviderHost;
     }
 
     /**
@@ -45,7 +56,7 @@ export default class DiscordFileProvider extends BaseProvider {
         chunkNumber: number,
         isAbandoned: () => boolean,
     ): Promise<void> {
-        const response = await this.client.getDiscordClient().rest.post(`/channels/${channel.id}/messages`, {
+        const response = await this.discordHost.getDiscordClient().rest.post(`/channels/${channel.id}/messages`, {
             body: multipartBody,
             passThroughBody: true,
             headers: {
@@ -70,7 +81,7 @@ export default class DiscordFileProvider extends BaseProvider {
 
     public async createRawReadStream(file: IFile, range?: IByteRange): Promise<Readable> {
         return (await (new HttpStreamPool(file, range).getDownloadStream(async (id) => {
-            return (await this.client.getFilesChannel().messages.fetch(id)).attachments.first()!.url;
+            return (await this.discordHost.getFilesChannel().messages.fetch(id)).attachments.first()!.url;
         })));
     }
 
@@ -87,7 +98,7 @@ export default class DiscordFileProvider extends BaseProvider {
     public async createRawWriteStream(file: IFile): Promise<Writable> {
         Log.info(".createRawWriteStream() - file: " + file.name);
 
-        const channel = this.client.getFilesChannel();
+        const channel = this.discordHost.getFilesChannel();
         const baseName = path.parse(truncate(file.name, 15)).name;
 
         let chunkId = 1;
@@ -221,7 +232,7 @@ export default class DiscordFileProvider extends BaseProvider {
     public async processDeletionQueue(): Promise<void> {
         if (this.deletionQueue.length > 0) {
             const info = this.deletionQueue.shift()!;
-            const channel = this.client.getDiscordClient().channels.cache.get(info.channel) as TextChannel;
+            const channel = this.discordHost.getDiscordClient().channels.cache.get(info.channel) as TextChannel;
 
             Log.info(
                 "[provider] Deleting message " + info.message + " in channel " + info.channel +

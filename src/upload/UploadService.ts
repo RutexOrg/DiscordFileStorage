@@ -5,6 +5,7 @@ import { pipeline } from "stream/promises";
 import VolumeEx from "../file/VolumeEx.js";
 import { createVFile, IChunkInfo, IFile } from "../file/IFile.js";
 import BaseProvider, { type IByteRange } from "../provider/BaseProvider.js";
+import { flattenChunks } from "../provider/chunkModel.js";
 import StagingArea from "../staging/StagingArea.js";
 import { IUploadSession, UploadAbortedError, UploadLockedError } from "../staging/types.js";
 import Log from "../Log.js";
@@ -209,14 +210,23 @@ export default class UploadService {
         }
     }
 
-    /** Queues provider chunks of content that is being replaced or abandoned for deletion. */
+    /**
+     * Queues every physical piece of the given logical chunks for deletion, routed to the provider
+     * holding it. Legacy chunks without a provider id belong to the provider's default.
+     */
     public queueChunksForDeletion(chunks: IChunkInfo[]): void {
         if (chunks.length === 0) {
             return;
         }
-        this.host.getProvider().addToDeletionQueue(chunks.map((chunk) => ({
+        const provider = this.host.getProvider();
+        const pieces = flattenChunks(chunks, provider.defaultProviderId);
+        if (pieces.length === 0) {
+            return;
+        }
+        provider.addToDeletionQueue(pieces.map((piece) => ({
             channel: this.host.getFilesChannel().id,
-            message: chunk.id,
+            message: piece.id,
+            providerId: piece.providerId,
         })));
     }
 

@@ -3,6 +3,7 @@ import { Readable, type Writable } from "stream";
 import VolumeEx from "../file/VolumeEx.js";
 import { createVFile, type IFile } from "../file/IFile.js";
 import BaseProvider, { sliceByteRange, type IByteRange } from "../provider/BaseProvider.js";
+import { chunkRefsOf } from "../provider/chunkModel.js";
 import StagingArea from "../staging/StagingArea.js";
 import DownloadStaging from "../staging/DownloadStaging.js";
 import UploadService, { UploadTargetDirectoryError } from "../upload/UploadService.js";
@@ -536,15 +537,15 @@ export default class DiFS {
      */
     public async openReadSnapshot(file: IFile, range?: IByteRange): Promise<DiFSReadHandle> {
         const provider = this.host.getProvider();
-        const chunkIds = file.chunks.map((c) => c.id);
-        if (chunkIds.length > 0) {
-            provider.pinChunkMessages(chunkIds);
+        const chunkRefs = chunkRefsOf(file, provider.defaultProviderId);
+        if (chunkRefs.length > 0) {
+            provider.pinChunkMessages(chunkRefs);
         }
         let released = false;
         const release = () => {
-            if (!released && chunkIds.length > 0) {
+            if (!released && chunkRefs.length > 0) {
                 released = true;
-                provider.unpinChunkMessages(chunkIds);
+                provider.unpinChunkMessages(chunkRefs);
             }
         };
         try {

@@ -145,8 +145,8 @@ export class FakeProvider extends BaseProvider {
     private createGate?: Promise<void>;
     private idCounter = 0;
 
-    constructor(chunkSize = FAKE_PROVIDER_CHUNK_SIZE) {
-        super(undefined as never);
+    constructor(chunkSize = FAKE_PROVIDER_CHUNK_SIZE, providerId = "fake") {
+        super(undefined as never, providerId);
         this.chunkSize = chunkSize;
     }
 

@@ -1,5 +1,6 @@
 import nodeFS from 'fs';
 import os from 'os';
+import path from 'path';
 import http from 'http';
 import DiscordFileProvider, { MAX_CHUNK_SIZE } from './provider/DiscordFileProvider.js';
 import axios from './helper/AxiosInstance.js';
@@ -20,10 +21,28 @@ import DiFS from './fs/DiFS.js';
 import DiFSMetadataStore, { type DiFSMetadataSaveOptions } from './fs/DiFSMetadataStore.js';
 import { DiFSIndexLockedError, type DiFSIndexLease, type DiFSIndexLock } from './fs/DiFSIndexLock.js';
 import DiscordDiFSIndexLock from './fs/DiscordDiFSIndexLock.js';
+import CompositeProvider, { type CompositeProviderEntryConfig, type ProviderMode, type ProviderRuntimeState } from './provider/CompositeProvider.js';
+import RepairService from './provider/RepairService.js';
+import { auditFileRecoverability, type IBootAuditResult } from './provider/chunkModel.js';
+import { LocalFileIndexStore, StubIndexStore, type IndexStore } from './fs/IndexStore.js';
+import DiscordIndexStore from './fs/DiscordIndexStore.js';
 import { formatDiFSIndexLockLine } from './fs/DiFSMetadataLock.js';
 import type { DirectoryJSON } from 'memfs/lib/volume.js';
 import { Readable, Writable } from 'stream';
 import Log from './Log.js';
+
+/** One storage provider taking part in this app, by config (the app constructs Discord itself). */
+export interface DICloudProviderConfig {
+    id: string;
+    mode: ProviderMode;
+    /** Pre-built provider instance (tests/fakes). When absent, the app builds it by id. */
+    provider?: BaseProvider;
+    /** Discord chunk size override (only for the built-in Discord provider). */
+    chunkSize?: number;
+    maxPartSize?: number;
+    uploadConcurrency?: number;
+    failedUploadRetryTimeMs?: number;
+}
 
 export interface DICloudAppOptions extends ClientOptions {
     metaChannelName: string;
@@ -60,6 +79,21 @@ export interface DICloudAppOptions extends ClientOptions {
     indexLockSettleMs?: number;
     /** Set false to skip the index lease entirely (test doubles embedding the app machinery). */
     indexLockEnabled?: boolean;
+
+    /**
+     * Storage providers for this app. Absent = the historical single Discord provider. When set,
+     * all entries must declare the same mode (single/nas/parallel) or boot refuses; the entries are
+     * composed behind one `CompositeProvider`.
+     */
+    storageProviders?: DICloudProviderConfig[];
+    /** Encryption record size for new files written through a composite provider. */
+    encryptionRecordPlainSize?: number;
+    /**
+     * Where the index lives: "discord" (default, the metadata message), "local" (a JSON file, see
+     * `indexLocalPath`), or any other id (a stub that refuses to boot until implemented).
+     */
+    indexProvider?: string;
+    indexLocalPath?: string;
 }
 
 /**
@@ -111,6 +145,10 @@ export default class DICloudApp {
     /** Protocol-agnostic filesystem core shared by every transport (WebDAV today, FTP later). */
     private dfs: DiFS;
     private readonly indexLock: DiFSIndexLock;
+    private readonly indexStore: IndexStore;
+    private indexLocation: unknown;
+    private readonly repairService?: RepairService;
+    private lastBootAudit?: IBootAuditResult;
     private readonly allowReadIndexRequested: boolean;
     private readonly indexLockEnabled: boolean;
     private indexLease?: DiFSIndexLease;
@@ -123,6 +161,8 @@ export default class DICloudApp {
     private shutdownPromise?: Promise<void>;
     /** Set by `initCleanup()`: a read-only boot must not write the metadata back on shutdown. */
     private cleanupMode = false;
+    /** Set when boot failed partway: shutdown must release everything without saving anything. */
+    private bootFailed = false;
 
     constructor(options: DICloudAppOptions, guildId: string) {
         this.discordClient = options.discordClient ?? new Client(options);
@@ -146,7 +186,21 @@ export default class DICloudApp {
 
 
         this.guildId = guildId;
-        this.provider = new DiscordFileProvider(this, options.chunkSize);
+        if (options.storageProviders?.length) {
+            const entries: CompositeProviderEntryConfig[] = options.storageProviders.map((cfg) => ({
+                id: cfg.id,
+                mode: cfg.mode,
+                provider: cfg.provider ?? this.createProviderById(cfg.id, cfg.chunkSize ?? options.chunkSize),
+                maxPartSize: cfg.maxPartSize,
+                uploadConcurrency: cfg.uploadConcurrency,
+                failedUploadRetryTimeMs: cfg.failedUploadRetryTimeMs,
+            }));
+            this.provider = new CompositeProvider(this, entries, {
+                encryptionRecordPlainSize: options.encryptionRecordPlainSize,
+            });
+        } else {
+            this.provider = new DiscordFileProvider(this, options.chunkSize);
+        }
         this.staging = new StagingArea(options.staging, this.provider);
         this.uploads = new UploadService(this);
         this.downloadStaging = new DownloadStaging();
@@ -170,7 +224,49 @@ export default class DICloudApp {
                 this.metadataMessage = await this.metadataMessage.edit({ content }) as unknown as Message<boolean>;
             },
         }, { settleMs: options.indexLockSettleMs });
+        const indexProviderId = options.indexProvider ?? "discord";
+        if (indexProviderId === "discord") {
+            this.indexStore = new DiscordIndexStore({
+                locateMetadataMessage: async (createIfMissing) => {
+                    this.metadataMessage = await this.locateMetadataMessage(createIfMissing);
+                    return this.metadataMessage;
+                },
+                loadFromMessage: async (location) => {
+                    await this.loadFilesFromMessage(location as Message<boolean>);
+                    return this.metadataStore.toJSON();
+                },
+                acquireIndexLease: (allowReadIndex) => this.acquireLeaseFromDiscordLock(allowReadIndex),
+                persistToDiscord: (json, saveOptions) => this.persistMetadataToDiscord(json, saveOptions),
+            });
+        } else if (indexProviderId === "local") {
+            this.indexStore = new LocalFileIndexStore(
+                options.indexLocalPath ?? path.join(os.tmpdir(), "dicloud", "index.json"),
+            );
+        } else {
+            this.indexStore = new StubIndexStore(indexProviderId);
+        }
         this.dfs = new DiFS(this);
+        if (this.provider instanceof CompositeProvider) {
+            const composite = this.provider;
+            this.repairService = new RepairService({
+                getFs: () => this.getFs(),
+                getDiFS: () => this.getDiFS(),
+                getProvider: () => composite,
+                markForUpload: () => this.markForUpload(),
+                isIndexReadOnly: () => this.isIndexReadOnly(),
+            });
+        }
+    }
+
+    /**
+     * Builds a built-in provider by id. Discord is the only real one today; other ids are explicit
+     * stubs so configuration fails loudly instead of silently using the wrong backend.
+     */
+    private createProviderById(id: string, chunkSize?: number): BaseProvider {
+        if (id === "discord") {
+            return new DiscordFileProvider(this, chunkSize);
+        }
+        throw new Error("Storage provider '" + id + "' is not implemented yet (architecture stub)");
     }
 
     public shouldEncryptFiles(): boolean {
@@ -214,20 +310,22 @@ export default class DICloudApp {
         const readOnlyRequested = this.allowReadIndexRequested;
         await this.preload(!readOnlyRequested);
         await this.snapshots.init();
-        // Locate before locking: the lock claim lives in this message's content, so a refused
-        // boot never downloads the index attachment at all.
-        this.metadataMessage = await this.locateMetadataMessage(!readOnlyRequested);
-        await this.acquireIndexLease(readOnlyRequested);
+        // Locate before locking: for the Discord backend the lock claim lives in the metadata
+        // message's content, so a refused boot never downloads the index attachment at all.
+        this.indexLocation = await this.indexStore.locateOrCreate({ createIfMissing: !readOnlyRequested });
+        this.installIndexLease(await this.indexStore.acquireLease(this.indexLocation, { allowReadIndex: readOnlyRequested }));
         if (this.indexReadOnly) {
             // Read-only index inspection (`--allow-read-index`): load only. No staging area (it
             // would clear the writer process's folder), no deletion ticker, no snapshot rotation
             // races with the writer, and saves are refused by the metadata store.
             this.cleanupMode = true;
-            await this.loadFilesFromMessage(this.metadataMessage);
+            await this.loadIndexFromStore();
+            this.auditIndexAfterLoad();
             Log.info("DICloud initialized read-only, files loaded: ", Object.keys(this.fs.toJSON()).length);
             return;
         }
-        await this.loadFilesFromMessage(this.metadataMessage);
+        await this.loadIndexFromStore();
+        this.auditIndexAfterLoad();
         this.backupFilesystemImage("boot");
         Log.info("DICloud initialized, files loaded: ", Object.keys(this.fs.toJSON()).length);
 
@@ -240,27 +338,106 @@ export default class DICloudApp {
      * refused, unless read-only inspection was requested — then the lease is shared/read-only
      * and this process never writes the index.
      */
-    private async acquireIndexLease(allowReadIndex: boolean): Promise<void> {
+    private async acquireLeaseFromDiscordLock(allowReadIndex: boolean): Promise<DiFSIndexLease> {
         if (!this.indexLockEnabled) {
-            this.indexReadOnly = allowReadIndex;
-            return;
+            return {
+                mode: allowReadIndex ? "read" : "write",
+                ownerId: "index-lock-disabled",
+                release: async () => undefined,
+            };
         }
-        this.indexLease = await this.indexLock.acquire(
+        return this.indexLock.acquire(
             { guildId: this.guildId, metaChannelId: this.metaChannel.id },
             { allowReadIndex },
         );
-        // Fencing: if the lease is ever lost to another host, this process fences itself
-        // read-only at once (DiFS guardWrite + the metadata store both consult indexReadOnly).
-        this.indexLease.onLost = () => {
+    }
+
+    /**
+     * Installs a lease from whichever index store: fencing on loss (DiFS guardWrite + the metadata
+     * store both consult `indexReadOnly`) and the read-only flag for `--allow-read-index`.
+     */
+    private installIndexLease(lease: DiFSIndexLease): void {
+        this.indexLease = lease;
+        lease.onLost = () => {
             if (!this.indexReadOnly) {
                 Log.error("Index lock lost to another process: fencing this process read-only");
             }
             this.indexReadOnly = true;
         };
-        this.indexReadOnly = this.indexLease.mode === "read";
+        this.indexReadOnly = lease.mode === "read";
         if (this.indexReadOnly) {
             Log.info("Index lease is read-only (--allow-read-index): this process will not write the index.");
         }
+    }
+
+    /** Loads the index through the configured store and installs it in the metadata store. */
+    private async loadIndexFromStore(): Promise<void> {
+        const json = await this.indexStore.load(this.indexLocation);
+        this.fs = this.metadataStore.loadFromJSON(json);
+    }
+
+    /**
+     * Boot audit (every mode, including read-only inspection): a file whose chunk no enabled
+     * provider holds completely refuses the boot with the damaged list; readable files with
+     * partial/missing copies are warned about.
+     */
+    private auditIndexAfterLoad(): void {
+        let entries: Array<{ path: string; file: IFile }>;
+        try {
+            entries = this.dfs.listRecursiveFiles("/");
+        } catch {
+            return;
+        }
+        const result = auditFileRecoverability(entries, new Set(this.getEnabledProviderIds()), this.provider.defaultProviderId);
+        this.lastBootAudit = result;
+        if (result.damaged.length > 0) {
+            const lines = result.damaged.map((entry) => "  " + entry.path + " (chunks: " + entry.chunks.join(", ") + ")");
+            throw new Error(
+                "Filesystem index contains files whose chunks are not held completely by any enabled provider:\n" +
+                lines.join("\n") +
+                "\nRe-enable the missing provider(s) or repair the index before booting.",
+            );
+        }
+        for (const entry of result.degraded) {
+            Log.warn("Boot audit: " + entry.path + " is readable but has incomplete copies: " + entry.details.join("; "));
+        }
+    }
+
+    /** Provider ids whose chunks may be read/written in this process. */
+    public getEnabledProviderIds(): string[] {
+        return this.provider instanceof CompositeProvider
+            ? this.provider.providerIds
+            : [this.provider.providerId];
+    }
+
+    /** Simple provider/repair statistics for the panel and health reporting. */
+    public getProviderStats(): {
+        mode: ProviderMode;
+        providers: ProviderRuntimeState[];
+        audit: { damaged: number; degraded: number };
+        repair: { pending: number; forgotten: number; degradedFiles: number };
+    } {
+        const providers: ProviderRuntimeState[] = this.provider instanceof CompositeProvider
+            ? this.provider.getProviderStates()
+            : [{
+                id: this.provider.providerId,
+                mode: "single",
+                down: false,
+                failuresLastHour: 0,
+                maxPartSize: this.provider.calculateProviderMaxSize(),
+                uploadConcurrency: 1,
+                deletionQueueLength: this.provider.deletionQueue.length,
+                pinnedChunks: this.provider.pinnedChunkCount,
+            }];
+        return {
+            mode: this.provider instanceof CompositeProvider ? this.provider.mode : "single",
+            providers,
+            audit: {
+                damaged: this.lastBootAudit?.damaged.length ?? 0,
+                degraded: this.lastBootAudit?.degraded.length ?? 0,
+            },
+            repair: this.repairService?.stats() ?? { pending: 0, forgotten: 0, degradedFiles: 0 },
+        };
     }
 
     /** True in read-only index mode: DiFS refuses every mutation and saves are skipped. */
@@ -282,9 +459,10 @@ export default class DICloudApp {
         await this.snapshots.init();
         // Cleanup must not run against an index another process is writing (its in-flight
         // chunks would look orphaned) — unless it was asked for read-only inspection.
-        this.metadataMessage = await this.locateMetadataMessage(false);
-        await this.acquireIndexLease(this.allowReadIndexRequested);
-        await this.loadFilesFromMessage(this.metadataMessage);
+        this.indexLocation = await this.indexStore.locateOrCreate({ createIfMissing: false });
+        this.installIndexLease(await this.indexStore.acquireLease(this.indexLocation, { allowReadIndex: this.allowReadIndexRequested }));
+        await this.loadIndexFromStore();
+        this.auditIndexAfterLoad();
         if (!this.indexReadOnly) {
             this.backupFilesystemImage("boot");
         }
@@ -466,7 +644,10 @@ export default class DICloudApp {
         return this.metadataStore.saveNow({ driveOnly, forceDrive: driveSaveForce });
     }
 
-    /** The store's persist implementation: local drive copy (when configured) + metadata message edit. */
+    /**
+     * The metadata store's persist implementation: optional local drive copy, then the configured
+     * index store (Discord metadata message by default).
+     */
     private async persistMetadata(json: DirectoryJSON, options: DiFSMetadataSaveOptions): Promise<void> {
         if (options.driveOnly) {
             this.saveToDrive();
@@ -475,7 +656,15 @@ export default class DICloudApp {
         if (this.saveToDisk || options.forceDrive) {
             this.saveToDrive();
         }
+        if (this.indexStore.providerId !== "discord") {
+            await this.indexStore.persist(this.indexLocation, json, options);
+            return;
+        }
+        await this.persistMetadataToDiscord(json, options);
+    }
 
+    /** The Discord index save: fencing check, then edit the metadata message (lock line included). */
+    private async persistMetadataToDiscord(json: DirectoryJSON, options: DiFSMetadataSaveOptions): Promise<void> {
         const file = JSON.stringify(json);
         try {
             // Fencing: never overwrite an index another host now owns. The lease re-reads the
@@ -534,6 +723,9 @@ export default class DICloudApp {
      */
     private async tick() {
         await this.provider.processDeletionQueue();
+        if (this.repairService && !this.cleanupMode) {
+            await this.repairService.processDue().catch((err) => Log.error("NAS repair scan failed", err));
+        }
     }
 
     public getProvider(): BaseProvider {
@@ -587,7 +779,7 @@ export default class DICloudApp {
 
     /** Best-effort backup of the current filesystem image; never throws and never blocks boot/shutdown. */
     private backupFilesystemImage(label: "boot" | "shutdown"): void {
-        if (!this.fs || this.indexReadOnly) {
+        if (!this.fs || this.indexReadOnly || this.bootFailed) {
             // A read-only inspector must not rotate the writer process's snapshot folder.
             return;
         }
@@ -635,6 +827,16 @@ export default class DICloudApp {
         return this.shutdownPromise;
     }
 
+    /**
+     * Releases a partially booted app after a failed boot: stops everything, frees the singleton
+     * and the gateway, and — unlike a normal shutdown — saves nothing (the index may be the very
+     * thing that failed).
+     */
+    public async abortFailedBoot(): Promise<void> {
+        this.bootFailed = true;
+        await this.shutdown();
+    }
+
     private async performShutdown(saveToDfive: boolean): Promise<void> {
         // Stop accepting new requests first, then let uploads that already have all their data finish.
         if (this.httpServer) {
@@ -652,8 +854,8 @@ export default class DICloudApp {
         await this.copies.stop();
         await this.staging.stop(this.shutdownGraceMs);
         await this.downloadStaging.stop();
-        if (this.cleanupMode) {
-            Log.info("Cleanup mode: metadata is left untouched.");
+        if (this.cleanupMode || this.bootFailed) {
+            Log.info("Cleanup/failed-boot mode: metadata is left untouched.");
         } else {
             try {
                 await this.saveFiles(false, saveToDfive);

@@ -6,6 +6,7 @@ import { pipeline } from "stream/promises";
 import VolumeEx from "../file/VolumeEx.js";
 import { IFile } from "../file/IFile.js";
 import BaseProvider from "../provider/BaseProvider.js";
+import { chunkRefsOf, type IChunkRef } from "../provider/chunkModel.js";
 import Log from "../Log.js";
 import StagingArea from "../staging/StagingArea.js";
 import StagedUpload from "../staging/StagedUpload.js";
@@ -68,8 +69,8 @@ interface IFileCopyJob {
     live?: IUploadSession;
     declaredSize: number | null;
     encrypted: boolean;
-    /** Chunk ids pinned in the provider until the source has been read completely. */
-    pinnedIds: string[];
+    /** Physical pieces pinned in their providers until the source has been read completely. */
+    pinnedRefs: IChunkRef[];
 }
 
 /**
@@ -215,9 +216,9 @@ export default class CopyService {
         const fs = this.host.getFs();
         const snapshot = fs.getFile(src);
         const live = this.host.getStaging().getLive(src);
-        const pinnedIds = snapshot.chunks.map((chunk) => chunk.id);
-        if (pinnedIds.length > 0) {
-            this.host.getProvider().pinChunkMessages(pinnedIds);
+        const pinnedRefs = chunkRefsOf(snapshot, this.host.getProvider().defaultProviderId);
+        if (pinnedRefs.length > 0) {
+            this.host.getProvider().pinChunkMessages(pinnedRefs);
         }
         return {
             src,
@@ -226,7 +227,7 @@ export default class CopyService {
             live,
             declaredSize: live?.visibleSize ?? this.host.getProvider().plaintextSize(snapshot),
             encrypted: live?.file.encrypted ?? snapshot.encrypted,
-            pinnedIds,
+            pinnedRefs,
         };
     }
 
@@ -268,9 +269,9 @@ export default class CopyService {
     }
 
     private releasePins(job: IFileCopyJob): void {
-        if (job.pinnedIds.length > 0) {
-            this.host.getProvider().unpinChunkMessages(job.pinnedIds);
-            job.pinnedIds = [];
+        if (job.pinnedRefs.length > 0) {
+            this.host.getProvider().unpinChunkMessages(job.pinnedRefs);
+            job.pinnedRefs = [];
         }
     }
 

@@ -1,4 +1,3 @@
-import DICloudApp from "../DICloudApp";
 import MutableBuffer from "../helper/MutableBuffer";
 
 import { createVFile, IFile } from "../file/IFile";
@@ -10,6 +9,10 @@ import { scryptSync } from "crypto";
 import { createDecryptingStream, createRecordEncryptor, IRecordEncryptor } from "./FileCipher.js";
 
 import Log from "../Log";
+import type { IChunkRef } from "./chunkModel.js";
+
+/** AES-GCM tag bytes appended to every encryption record (the stored record is plaintext + this). */
+export const ENCRYPTION_RECORD_TAG_SIZE = 16;
 
 /** A staged upload whose bytes are already in provider format (encrypted) when encryption is enabled. */
 export interface IStagedCipher {
@@ -19,8 +22,11 @@ export interface IStagedCipher {
     decrypt(source: Readable): Readable;
 }
 export interface IDelayedDeletionEntry {
+    /** Discord-style locator fields, retained for the providers that use them. */
     channel: string;
     message: string;
+    /** Which provider holds this piece. Absent = this provider (legacy callers). */
+    providerId?: string;
 }
 
 /**
@@ -32,10 +38,20 @@ export interface IByteRange {
     end: number;
 }
 
+/**
+ * The subset of the host application a provider needs: the encryption password. Providers depend
+ * only on this narrow port (a Discord provider adds its own via its host interface), never on the
+ * whole app — that is what keeps provider implementations independent of the rest of the system.
+ */
+export interface IProviderHost {
+    getEncryptPassword(): string;
+    shouldEncryptFiles(): boolean;
+}
+
 export default abstract class BaseProvider {
     private static readonly KEY_CACHE_LIMIT = 64;
 
-    private _app: DICloudApp;
+    private _app: IProviderHost;
     private fileDeletionQueue: Array<IDelayedDeletionEntry> = [];
     /**
      * Provider chunk ids whose physical deletion is deferred because an in-flight reader (a server-side
@@ -54,7 +70,7 @@ export default abstract class BaseProvider {
      */
     private readonly keyCache = new Map<string, Uint8Array>();
 
-    public constructor(app: DICloudApp) {
+    public constructor(app: IProviderHost, private readonly _providerId: string = "discord") {
         this._app = app;
     }
 
@@ -62,9 +78,32 @@ export default abstract class BaseProvider {
         return this._app;
     }
 
+    /** Stable identity of this provider in configuration and in chunk references. */
+    public get providerId(): string {
+        return this._providerId;
+    }
+
+    /**
+     * Provider that legacy chunk entries (no `providerId`) belong to. A single provider is its own
+     * default; a composite overrides this with its primary member.
+     */
+    public get defaultProviderId(): string {
+        return this._providerId;
+    }
+
+    /**
+     * Pin-map key for one physical piece. Keys are always provider-namespaced, so pieces of two
+     * providers can never collide even when their native ids look alike.
+     */
+    protected chunkPinKey(ref: string | IChunkRef): string {
+        return typeof ref === "string"
+            ? this._providerId + ":" + ref
+            : (ref.providerId || this._providerId) + ":" + ref.id;
+    }
+
     public addToDeletionQueue(info: IDelayedDeletionEntry[]) {
         for (const entry of info) {
-            if (this.pinnedChunkMessages.has(entry.message)) {
+            if (this.isChunkPinned(entry)) {
                 this.deferredDeletions.push(entry);
             } else {
                 this.fileDeletionQueue.push(entry);
@@ -73,19 +112,30 @@ export default abstract class BaseProvider {
     }
 
     /** True while at least one reader still needs this chunk's bytes. */
-    public isChunkPinned(id: string): boolean {
-        return (this.pinnedChunkMessages.get(id) ?? 0) > 0;
+    public isChunkPinned(id: string | IChunkRef | IDelayedDeletionEntry): boolean {
+        const ref: IChunkRef = typeof id === "string"
+            ? { providerId: this._providerId, id }
+            : "message" in id
+                ? { providerId: id.providerId ?? this._providerId, id: id.message }
+                : { providerId: id.providerId || this._providerId, id: id.id };
+        return (this.pinnedChunkMessages.get(this.chunkPinKey(ref)) ?? 0) > 0;
     }
 
-    /** Defers physical deletion of the given chunk ids until {@link unpinChunkMessages} releases them. */
-    public pinChunkMessages(ids: Iterable<string>): void {
+    /** Number of pieces currently pinned against deletion in this provider. */
+    public get pinnedChunkCount(): number {
+        return this.pinnedChunkMessages.size;
+    }
+
+    /** Defers physical deletion of the given pieces until {@link unpinChunkMessages} releases them. */
+    public pinChunkMessages(ids: Iterable<string | IChunkRef>): void {
         for (const id of ids) {
-            this.pinnedChunkMessages.set(id, (this.pinnedChunkMessages.get(id) ?? 0) + 1);
+            const key = this.chunkPinKey(id);
+            this.pinnedChunkMessages.set(key, (this.pinnedChunkMessages.get(key) ?? 0) + 1);
         }
         // Entries queued just before the pin (a delete racing the copy start) are held back too.
         const stillQueued: Array<IDelayedDeletionEntry> = [];
         for (const entry of this.fileDeletionQueue) {
-            if (this.pinnedChunkMessages.has(entry.message)) {
+            if (this.isChunkPinned(entry)) {
                 this.deferredDeletions.push(entry);
             } else {
                 stillQueued.push(entry);
@@ -94,19 +144,20 @@ export default abstract class BaseProvider {
         this.fileDeletionQueue = stillQueued;
     }
 
-    /** Releases one pin per id; chunk deletions deferred by it move to the normal deletion queue at zero. */
-    public unpinChunkMessages(ids: Iterable<string>): void {
+    /** Releases one pin per piece; chunk deletions deferred by it move to the normal deletion queue at zero. */
+    public unpinChunkMessages(ids: Iterable<string | IChunkRef>): void {
         for (const id of ids) {
-            const count = (this.pinnedChunkMessages.get(id) ?? 0) - 1;
+            const key = this.chunkPinKey(id);
+            const count = (this.pinnedChunkMessages.get(key) ?? 0) - 1;
             if (count > 0) {
-                this.pinnedChunkMessages.set(id, count);
+                this.pinnedChunkMessages.set(key, count);
             } else {
-                this.pinnedChunkMessages.delete(id);
+                this.pinnedChunkMessages.delete(key);
             }
         }
         const stillDeferred: Array<IDelayedDeletionEntry> = [];
         for (const entry of this.deferredDeletions) {
-            if (this.pinnedChunkMessages.has(entry.message)) {
+            if (this.isChunkPinned(entry)) {
                 stillDeferred.push(entry);
             } else {
                 this.fileDeletionQueue.push(entry);
@@ -147,12 +198,52 @@ export default abstract class BaseProvider {
      * upload (ciphertext when encryption is on), so flushing it is a pure read and retries never re-encrypt.
      * A local GET still gets plaintext through {@link decryptStagedStream}.
      */
+    /**
+     * Encryption record sizes of one file. New files carry `encryptionRecordPlainSize`; the stored
+     * record is always plaintext + one GCM tag. Legacy files derive the record size from the provider
+     * that stored their chunks ({@link legacyEncryptionRecordPlainSize}), which for Discord is exactly
+     * the historical format.
+     */
+    protected recordSizesFor(file: IFile): { plain: number; saved: number } {
+        if (file.encryptionRecordPlainSize) {
+            return {
+                plain: file.encryptionRecordPlainSize,
+                saved: file.encryptionRecordPlainSize + ENCRYPTION_RECORD_TAG_SIZE,
+            };
+        }
+        const plain = this.legacyEncryptionRecordPlainSize(file);
+        return { plain, saved: plain + ENCRYPTION_RECORD_TAG_SIZE };
+    }
+
+    /**
+     * Record size of a legacy file without a recorded one. A plain provider answers its own chunk
+     * capacity; a composite overrides this to ask the provider that actually holds the file's chunks.
+     */
+    protected legacyEncryptionRecordPlainSize(_file: IFile): number {
+        return this.calculateProviderMaxSize();
+    }
+
+    /**
+     * Plaintext record size to write a file with. When `assignDerived` is set (the write paths), a
+     * derived size is recorded on the file so later reads never have to re-derive it.
+     */
+    protected encryptionRecordPlainSizeFor(file: IFile, assignDerived = false): number {
+        if (file.encryptionRecordPlainSize) {
+            return file.encryptionRecordPlainSize;
+        }
+        const plain = this.legacyEncryptionRecordPlainSize(file);
+        if (assignDerived) {
+            file.encryptionRecordPlainSize = plain;
+        }
+        return plain;
+    }
+
     public createStagedCipher(file: IFile): IStagedCipher {
         if (!file.encrypted) {
             return { encryptor: null, decrypt: (source) => source };
         }
         return {
-            encryptor: createRecordEncryptor(this.keyFor(file.salt), file.iv, this.calculateProviderMaxSize()),
+            encryptor: createRecordEncryptor(this.keyFor(file.salt), file.iv, this.encryptionRecordPlainSizeFor(file, true)),
             decrypt: (source) => this.decryptStagedStream(source, file),
         };
     }
@@ -162,7 +253,7 @@ export default abstract class BaseProvider {
         if (!file.encrypted) {
             return source;
         }
-        return createDecryptingStream(source, this.createCipher(file.iv, file.salt), this.calculateSavedFileSize());
+        return createDecryptingStream(source, this.createCipher(file.iv, file.salt), this.recordSizesFor(file).saved);
     }
 
     /**
@@ -199,8 +290,7 @@ export default abstract class BaseProvider {
         // Only the encryption records overlapping the plaintext range are fetched from the provider.
         // Records are fixed-size and restart with the same IV (the file format), so a record can be
         // decrypted on its own; the exact range is then cut out of the decrypted records.
-        const plainRecord = this.calculateProviderMaxSize();
-        const savedRecord = this.calculateSavedFileSize();
+        const { plain: plainRecord, saved: savedRecord } = this.recordSizesFor(file);
         const firstRecord = Math.floor(range.start / plainRecord);
         const lastRecord = Math.floor(range.end / plainRecord);
         const cipherStart = firstRecord * savedRecord;
@@ -240,7 +330,7 @@ export default abstract class BaseProvider {
 
     private async createWriteStreamWithEncryption(file: IFile): Promise<Writable> {
         const rawWriteStream = await this.createRawWriteStream(file);
-        const encryptor = createRecordEncryptor(this.keyFor(file.salt), file.iv, this.calculateProviderMaxSize());
+        const encryptor = createRecordEncryptor(this.keyFor(file.salt), file.iv, this.encryptionRecordPlainSizeFor(file, true));
         const writeStreamAwaiter = withResolvers();
 
         let rawError: Error | undefined;
@@ -335,8 +425,9 @@ export default abstract class BaseProvider {
         if (!file.encrypted || file.size === 0) {
             return file.size;
         }
-        const records = Math.max(1, Math.ceil((file.size - 16) / this.calculateSavedFileSize()));
-        return Math.max(0, file.size - 16 * records);
+        const { saved } = this.recordSizesFor(file);
+        const records = Math.max(1, Math.ceil((file.size - ENCRYPTION_RECORD_TAG_SIZE) / saved));
+        return Math.max(0, file.size - ENCRYPTION_RECORD_TAG_SIZE * records);
     }
 
 

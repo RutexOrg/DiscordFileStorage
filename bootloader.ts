@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { Client, GatewayIntentBits } from "discord.js";
-import DICloudApp from "./src/DICloudApp.js";
+import DICloudApp, { type DICloudProviderConfig } from "./src/DICloudApp.js";
 import type { StagingOptions } from "./src/staging/types.js";
 import type { SnapshotOptions } from "./src/backup/SnapshotStore.js";
 import WebdavServer, { ServerOptions } from "./src/webdav/WebdavServer.js";
@@ -83,6 +83,17 @@ export interface IBootParams {
     indexLockSettleMs?: number;
     /** Set false to skip the index lease entirely. */
     indexLockEnabled?: boolean;
+
+    /**
+     * Storage providers for this instance. Absent = the historical single Discord provider. All
+     * entries must declare the same mode (single/nas/parallel) or boot refuses.
+     */
+    storageProviders?: DICloudProviderConfig[];
+    /** Encryption record size for new files written through a composite provider. */
+    encryptionRecordPlainSize?: number;
+    /** Index backend: "discord" (default), "local", or a future provider id (stub). */
+    indexProvider?: string;
+    indexLocalPath?: string;
 }
 
 export interface IBootParamsParsed extends IBootParams {
@@ -128,6 +139,17 @@ function bootPrecheck(params: IBootParams): IBootParamsParsed {
 
     if (params.metaChannelName.toLowerCase() === params.filesChannelName.toLowerCase()) {
         throw new Error("META_CHANNEL and FILES_CHANNEL env variables are set to the same value. Please set them to different values.");
+    }
+
+    if (params.storageProviders) {
+        for (const provider of params.storageProviders) {
+            if (!["single", "nas", "parallel"].includes(provider.mode)) {
+                throw new Error("Storage provider " + provider.id + " has invalid mode '" + provider.mode + "' (expected single|nas|parallel)");
+            }
+        }
+    }
+    if (params.encryptionRecordPlainSize !== undefined && params.encryptionRecordPlainSize < 1) {
+        throw new Error("ENCRYPTION_RECORD_PLAIN_SIZE must be at least 1");
     }
 
     return {
@@ -185,6 +207,10 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         allowReadIndex: params.allowReadIndex,
         indexLockSettleMs: params.indexLockSettleMs,
         indexLockEnabled: params.indexLockEnabled,
+        storageProviders: params.storageProviders,
+        encryptionRecordPlainSize: params.encryptionRecordPlainSize,
+        indexProvider: params.indexProvider,
+        indexLocalPath: params.indexLocalPath,
     }, params.guildId);
 
     Log.info("Logging in...");
@@ -210,9 +236,11 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
     try {
         await app.init();
     } catch (err) {
-        // A failed normal boot (e.g. the index is owned by another process) must release the
-        // gateway connection, otherwise the process hangs around logged in doing nothing.
-        await app.getDiscordClient().destroy().catch(() => undefined);
+        // A failed normal boot (e.g. the index is owned by another process, or the boot audit
+        // refused a damaged index) must release everything the half-booted app took — gateway,
+        // servers, lease and the DICloudApp singleton — otherwise the process hangs around
+        // logged in doing nothing, and no other app could ever boot in this process again.
+        await app.abortFailedBoot().catch(() => undefined);
         throw err;
     }
 
@@ -373,6 +401,8 @@ export async function envBoot() {
     const tlsCert = getEnv("TLS_CERT", "TLS certificate (PEM content or path to file)", "string", "") as string;
     const tlsChain = getEnv("TLS_CHAIN", "TLS CA chain (PEM content or path to file, optional)", "string", "") as string;
 
+    // Provider composition is code-level for now (boot params / DICloudApp options), deliberately
+    // not env-driven: the env boot always runs the historical single Discord provider + Discord index.
     const app = await boot({
         token,
         guildId,

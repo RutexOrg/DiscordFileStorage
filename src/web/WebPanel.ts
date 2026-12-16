@@ -62,6 +62,12 @@ export function registerWebPanel(
         });
     });
 
+    // Simple provider/repair statistics for the panel: group mode, per-provider health (down after
+    // repeated failures), boot-audit outcome and NAS copies still being repaired / given up.
+    web.get("/api/providers", (_req, res) => {
+        res.json(app.getProviderStats());
+    });
+
     // Raw-body upload used by the panel UI: PUT /api/upload?path=/folder/name.bin with the file as the
     // body. The answer already arrives once the bytes are on disk (the provider flush continues in the
     // background, like for a WebDAV PUT), so the XHR upload progress tracks the network side.
