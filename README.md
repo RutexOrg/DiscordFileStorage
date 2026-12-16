@@ -118,22 +118,11 @@ Rclone http endpoint: http://localhost:3000/http
 
 
 # Web panel uploads
-Open the web panel in a browser (``http://localhost:3000/``) and navigate to a folder. Files can be uploaded three ways, always into the folder being viewed:
-
-- the **Upload files** button (multiple files), or **Upload folder** to pick a whole folder tree;
-- **drag & drop** files or folders anywhere onto the page;
-- the **New folder** button to create a folder first.
-
-A small panel in the corner tracks every upload with progress and a cancel button, and the listing refreshes itself when an upload finishes. Dropped folders keep their relative paths (parent folders are created as needed).
-
-Uploads stream through the same staging pipeline as WebDAV PUTs (network -> disk -> Discord), so the browser request ends as soon as the bytes are on disk and the listing already shows the final size while Discord catches up. If ``USERS`` is set, the panel upload uses the same basic-auth credentials as everything else.
-
-Under the hood the panel sends a raw-body ``PUT /api/upload?path=/folder/name.bin``. The same PUT works directly on the HTTP endpoint below, e.g. ``curl -T file.bin http://localhost:3000/http/folder/file.bin`` (``201`` for a new file, ``200`` for an overwrite).
+Simple web UI is started with the server. Open the web panel in a browser (``http://localhost:3000/``). Panel implements basics operations and now has been tested and developed only for desktop navigation. 
 
 # rclone (HTTP endpoint)
 The server exposes a plain-HTTP endpoint that [rclone's ``http`` backend](https://rclone.org/http/) can read, so DICloud can be used as a normal rclone remote for downloads, syncs-to-local and size/listing checks.
 - the dedicated mount, by default ``http://localhost:3000/http/`` (configurable with ``HTTP_PATH``, set it to ``none`` to disable the mount);
-- the panel root itself, ``http://localhost:3000/``, when the client is not a browser. Both serve the same files.
 
 ## Connecting rclone
 
