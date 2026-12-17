@@ -314,6 +314,9 @@ export default class DICloudApp {
         await this.waitForReady();
         Log.info("Client authenticated...")
         const readOnlyRequested = this.allowReadIndexRequested;
+        if (readOnlyRequested) {
+            Log.info("Read-only index mode (--allow-read-index): the single-writer lease is not acquired and may be held by another process.");
+        }
         await this.preload(!readOnlyRequested);
         await this.snapshotsReady;
         // Locate before locking: for the Discord backend the lock claim lives in the metadata
@@ -456,6 +459,9 @@ export default class DICloudApp {
         // Cleanup must not run against an index another process is writing (its in-flight
         // chunks would look orphaned) — unless it was asked for read-only inspection.
         this.indexLocation = await this.indexStore.locateOrCreate({ createIfMissing: false });
+        if (this.allowReadIndexRequested) {
+            Log.info("Read-only cleanup: the single-writer lease is not acquired and may be held by another process.");
+        }
         // As in init(): the index download overlaps the lease claim instead of following it.
         const startedLoad = this.indexStore.load(this.indexLocation);
         startedLoad.catch(() => undefined); // awaited below; prevents an unhandled rejection if the lease fails first

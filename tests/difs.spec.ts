@@ -1,3 +1,4 @@
+import fs from "fs";
 import { pipeline } from "stream/promises";
 import { Readable } from "stream";
 import { spawn } from "child_process";
@@ -5,6 +6,10 @@ import os from "os";
 
 import { DiFSIndexLockedError } from "../src/fs/DiFSIndexLock.js";
 import DiscordDiFSIndexLock from "../src/fs/DiscordDiFSIndexLock.js";
+import DiscordIndexStore from "../src/fs/DiscordIndexStore.js";
+import { bootWithClient } from "../bootloader.js";
+import { createFakeDiscordClient } from "../src/testing/FakeDiscordClient.js";
+import type { Client, TextChannel } from "discord.js";
 import {
     isDiFSMetadataLockLocallyDead,
     parseDiFSMetadataLock,
@@ -21,10 +26,12 @@ import {
     flushDeletionQueue,
     get,
     makeData,
+    DEFAULT_BOOT_PARAMS,
     request,
     sleep,
     tempDir,
     test,
+    waitFor,
     withApp,
 } from "./_helpers.js";
 import { assert } from "./assert";
@@ -300,6 +307,96 @@ test("Discord lock: claim, refusal of a second writer, read lease, and release r
     const again = await lock.acquire(info, { allowReadIndex: false });
     assert.is(again.mode, "write", "the index is claimable again after cleanup");
     await again.release();
+});
+
+test("Discord lock: read mode does not read or edit a foreign lock", async () => {
+    let reads = 0;
+    let edits = 0;
+    const foreign = lockRecord({ token: "foreign-token", heartbeatAt: new Date().toISOString() });
+    const host = {
+        readMetadataContent: async () => {
+            reads++;
+            return { content: withDiFSIndexLockLine("DiscordFS Metadata ✔", foreign), editedAt: Date.now() };
+        },
+        editMetadataContent: async () => {
+            edits++;
+        },
+    };
+    const lock = new DiscordDiFSIndexLock(host, { settleMs: 0 });
+
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: true });
+
+    assert.is(lease.mode, "read");
+    assert.is(reads, 0, "read mode must not even read the metadata message for the lock");
+    assert.is(edits, 0, "read mode must not edit the metadata message");
+    await lease.release();
+    assert.is(reads, 0);
+    assert.is(edits, 0);
+});
+
+test("Discord index store: read-only lease never contacts the lock/message, even if locked", async () => {
+    const channel = {
+        messages: {
+            fetch: async () => {
+                throw new Error("read-only mode must not contact Discord for the index lock");
+            },
+        },
+    } as unknown as TextChannel;
+
+    const store = new DiscordIndexStore({
+        client: {} as Client,
+        getMetaChannel: () => channel,
+        guildId: "g1",
+        metaChannelName: "meta",
+        settleMs: 0,
+        getTreeSizeBytes: () => 0,
+        saveToDriveFallback: () => {},
+    });
+
+    const lease = await store.acquireLease(undefined, { allowReadIndex: true });
+
+    assert.is(lease.mode, "read");
+    await lease.release();
+});
+
+test("boot with --allow-read-index starts while another writer holds the index lock", async () => {
+    const handle = createFakeDiscordClient();
+    const stagingDirectory = tempDir("dicloud-readonly-locked-");
+    try {
+        // Writer: creates the index, writes a file and keeps the lease.
+        const writer = await bootWithClient(handle.client, {
+            ...DEFAULT_BOOT_PARAMS,
+            stagingDirectory,
+            indexLockSettleMs: 0,
+        });
+        const writerBase = "http://127.0.0.1:" + writer.getHttpPort();
+        const uploaded = await request(writerBase, "PUT", "/api/upload?path=/locked-probe.txt", { body: Buffer.from("probe") });
+        assert.is(uploaded.status, 201);
+        await waitFor(async () => (await request(writerBase, "GET", "/dav/locked-probe.txt")).status === 200, 5_000, "writer index to include the file");
+
+        const metaChannel = writer.getMetadataChannel();
+        await writer.shutdown();
+
+        // Simulate the other process: a fresh, live lock line in the metadata message.
+        const messages = await metaChannel.messages.fetch({ limit: 1 });
+        const metaMessage = [...messages.values()][0];
+        await metaMessage.edit({ content: withDiFSIndexLockLine(metaMessage.content, lockRecord({ token: "other-process" })) });
+
+        // Second process with --allow-read-index must not take the lease, wait on it, or fail.
+        const reader = await bootWithClient(handle.client, {
+            ...DEFAULT_BOOT_PARAMS,
+            stagingDirectory,
+            allowReadIndex: true,
+            startWebdavServer: false,
+            indexLockSettleMs: 0,
+        });
+        assert.is(reader.isIndexReadOnly(), true, "reader runs read-only");
+        assert.is(reader.getDiFS().exists("/locked-probe.txt"), true, "reader loaded the existing index");
+        await reader.shutdown();
+    } finally {
+        await handle.discord.stop();
+        fs.rmSync(stagingDirectory, { recursive: true, force: true });
+    }
 });
 
 test("Discord lock: a stale owner's token is taken over", async () => {

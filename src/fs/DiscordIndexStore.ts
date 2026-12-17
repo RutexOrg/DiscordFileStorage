@@ -1,5 +1,6 @@
 import fs from "fs";
 import os from "os";
+import { randomUUID } from "crypto";
 import type { Client, Message, TextChannel } from "discord.js";
 import objectHash from "object-hash";
 import type { DirectoryJSON } from "memfs/lib/volume.js";
@@ -61,6 +62,15 @@ export interface DiscordIndexStoreDeps {
     saveToDriveFallback: () => void;
     /** Called after the index was recovered from the local fallback file instead of Discord. */
     onFallbackLoaded?: () => void;
+}
+
+/** Read leases never own the index and never touch the lock/message, so they cannot block on a writer. */
+function createReadOnlyLease(): DiFSIndexLease {
+    return {
+        mode: "read",
+        ownerId: "read-" + process.pid + "-" + randomUUID(),
+        release: async () => undefined,
+    };
 }
 
 /**
@@ -127,9 +137,16 @@ export default class DiscordIndexStore implements IndexStore {
     }
 
     public async acquireLease(_location: unknown, options: { allowReadIndex: boolean }): Promise<DiFSIndexLease> {
+        if (options.allowReadIndex) {
+            // Read-only inspection must never wait on, take over, or fail because another process
+            // owns the write lease. Do not even contact the lock/message here.
+            Log.info("[DiscordIndexStore]", "Read-only index: skipping the single-writer lease (it may be held by another process)");
+            this.lease = createReadOnlyLease();
+            return this.lease;
+        }
         if (this.deps.indexLockEnabled === false) {
             this.lease = {
-                mode: options.allowReadIndex ? "read" : "write",
+                mode: "write",
                 ownerId: "index-lock-disabled",
                 release: async () => undefined,
             };
@@ -137,7 +154,7 @@ export default class DiscordIndexStore implements IndexStore {
         }
         this.lease = await this.indexLock.acquire(
             { guildId: this.deps.guildId, metaChannelId: this.deps.getMetaChannel().id },
-            { allowReadIndex: options.allowReadIndex },
+            { allowReadIndex: false },
         );
         return this.lease;
     }
