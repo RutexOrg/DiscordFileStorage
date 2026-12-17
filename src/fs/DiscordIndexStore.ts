@@ -64,15 +64,6 @@ export interface DiscordIndexStoreDeps {
     onFallbackLoaded?: () => void;
 }
 
-/** Read leases never own the index and never touch the lock/message, so they cannot block on a writer. */
-function createReadOnlyLease(): DiFSIndexLease {
-    return {
-        mode: "read",
-        ownerId: "read-" + process.pid + "-" + randomUUID(),
-        release: async () => undefined,
-    };
-}
-
 /**
  * The index backend that has always existed: `discordfs.json` in the metadata message, with the
  * single-writer lease claimed inside that message's content (`DiscordDiFSIndexLock`). This store
@@ -137,13 +128,6 @@ export default class DiscordIndexStore implements IndexStore {
     }
 
     public async acquireLease(_location: unknown, options: { allowReadIndex: boolean }): Promise<DiFSIndexLease> {
-        if (options.allowReadIndex) {
-            // Read-only inspection must never wait on, take over, or fail because another process
-            // owns the write lease. Do not even contact the lock/message here.
-            Log.info("[DiscordIndexStore]", "Read-only index: skipping the single-writer lease (it may be held by another process)");
-            this.lease = createReadOnlyLease();
-            return this.lease;
-        }
         if (this.deps.indexLockEnabled === false) {
             this.lease = {
                 mode: "write",
@@ -152,10 +136,30 @@ export default class DiscordIndexStore implements IndexStore {
             };
             return this.lease;
         }
-        this.lease = await this.indexLock.acquire(
-            { guildId: this.deps.guildId, metaChannelId: this.deps.getMetaChannel().id },
-            { allowReadIndex: false },
-        );
+        try {
+            this.lease = await this.indexLock.acquire(
+                { guildId: this.deps.guildId, metaChannelId: this.deps.getMetaChannel().id },
+                { allowReadIndex: false },
+            );
+        } catch (err) {
+            if (!options.allowReadIndex || !(err instanceof DiFSIndexLockedError)) {
+                throw err;
+            }
+            // `--allow-read-index` explicitly bypasses a held lease: the server must start and all
+            // file operations must work as usual. This process does not own the di-lock line, so it
+            // cannot heartbeat or release it; saves still go through because this lease has no
+            // verifyStillOwned/currentLockRecord hooks. The first save rewrites the message without
+            // the foreign lock line, which fences the old owner on its next verification.
+            Log.warn(
+                "[DiscordIndexStore]",
+                "--allow-read-index: the index is locked by another process; starting anyway in forced write mode. Concurrent writers can corrupt the index.",
+            );
+            this.lease = {
+                mode: "write",
+                ownerId: "forced-write-" + process.pid + "-" + randomUUID(),
+                release: async () => undefined,
+            };
+        }
         return this.lease;
     }
 

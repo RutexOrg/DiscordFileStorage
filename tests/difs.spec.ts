@@ -1,4 +1,3 @@
-import fs from "fs";
 import { pipeline } from "stream/promises";
 import { Readable } from "stream";
 import { spawn } from "child_process";
@@ -7,8 +6,6 @@ import os from "os";
 import { DiFSIndexLockedError } from "../src/fs/DiFSIndexLock.js";
 import DiscordDiFSIndexLock from "../src/fs/DiscordDiFSIndexLock.js";
 import DiscordIndexStore from "../src/fs/DiscordIndexStore.js";
-import { bootWithClient } from "../bootloader.js";
-import { createFakeDiscordClient } from "../src/testing/FakeDiscordClient.js";
 import type { Client, TextChannel } from "discord.js";
 import {
     isDiFSMetadataLockLocallyDead,
@@ -26,12 +23,10 @@ import {
     flushDeletionQueue,
     get,
     makeData,
-    DEFAULT_BOOT_PARAMS,
     request,
     sleep,
     tempDir,
     test,
-    waitFor,
     withApp,
 } from "./_helpers.js";
 import { assert } from "./assert";
@@ -246,6 +241,38 @@ function fakeMetadataHost(initialContent: string, editedAt: number = Date.now())
     };
 }
 
+/** Minimal discord.js-like metadata channel for DiscordIndexStore: one message whose edit updates state. */
+function fakeMetaChannel(initialContent: string) {
+    const state = { content: initialContent, editedAt: Date.now() };
+    const message = {
+        id: "meta-message-1",
+        get content() {
+            return state.content;
+        },
+        get editedTimestamp() {
+            return state.editedAt;
+        },
+        edit: async ({ content }: { content: string }) => {
+            state.content = content;
+            state.editedAt = Date.now();
+            return message;
+        },
+    };
+    const channel = {
+        id: "meta-channel-1",
+        messages: {
+            fetch: async (arg?: { message?: string } | { limit?: number } | string) => {
+                if (typeof arg === "string" || (arg && typeof arg === "object" && "message" in arg)) {
+                    return message;
+                }
+                return new Map([[message.id, message]]);
+            },
+        },
+        send: async () => message,
+    };
+    return { state, channel };
+}
+
 function lockRecord(overrides: Partial<DiFSMetadataLockRecord> = {}): DiFSMetadataLockRecord {
     return { token: "token-1", heartbeatAt: new Date().toISOString(), pid: 4242, host: "test-host", ...overrides };
 }
@@ -334,68 +361,62 @@ test("Discord lock: read mode does not read or edit a foreign lock", async () =>
     assert.is(edits, 0);
 });
 
-test("Discord index store: read-only lease never contacts the lock/message, even if locked", async () => {
-    const channel = {
-        messages: {
-            fetch: async () => {
-                throw new Error("read-only mode must not contact Discord for the index lock");
-            },
-        },
-    } as unknown as TextChannel;
-
+test("Discord index store: --allow-read-index takes the normal write lease when the index is free", async () => {
+    const fake = fakeMetaChannel("DiscordFS Metadata ✔");
     const store = new DiscordIndexStore({
         client: {} as Client,
-        getMetaChannel: () => channel,
+        getMetaChannel: () => fake.channel as unknown as TextChannel,
         guildId: "g1",
         metaChannelName: "meta",
         settleMs: 0,
         getTreeSizeBytes: () => 0,
         saveToDriveFallback: () => {},
     });
+    await store.locateOrCreate();
 
     const lease = await store.acquireLease(undefined, { allowReadIndex: true });
 
-    assert.is(lease.mode, "read");
+    assert.is(lease.mode, "write");
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId, "it owns the lock line");
     await lease.release();
+    assert.is(parseDiFSMetadataLock(fake.state.content), undefined);
 });
 
-test("boot with --allow-read-index starts while another writer holds the index lock", async () => {
-    const handle = createFakeDiscordClient();
-    const stagingDirectory = tempDir("dicloud-readonly-locked-");
+test("Discord index store: --allow-read-index starts in forced write mode when another writer holds the lock", async () => {
+    const base = "DiscordFS Metadata ✔";
+    const fake = fakeMetaChannel(withDiFSIndexLockLine(base, lockRecord({ token: "foreign-token" })));
+    // The foreign owner is alive: its heartbeat advances, so a normal writer is refused.
+    const heartbeat = setInterval(() => {
+        fake.state.content = withDiFSIndexLockLine(base, lockRecord({ token: "foreign-token" }));
+        fake.state.editedAt = Date.now();
+    }, 50);
     try {
-        // Writer: creates the index, writes a file and keeps the lease.
-        const writer = await bootWithClient(handle.client, {
-            ...DEFAULT_BOOT_PARAMS,
-            stagingDirectory,
-            indexLockSettleMs: 0,
+        const store = new DiscordIndexStore({
+            client: {} as Client,
+            getMetaChannel: () => fake.channel as unknown as TextChannel,
+            guildId: "g1",
+            metaChannelName: "meta",
+            settleMs: 0,
+            getTreeSizeBytes: () => 0,
+            saveToDriveFallback: () => {},
         });
-        const writerBase = "http://127.0.0.1:" + writer.getHttpPort();
-        const uploaded = await request(writerBase, "PUT", "/api/upload?path=/locked-probe.txt", { body: Buffer.from("probe") });
-        assert.is(uploaded.status, 201);
-        await waitFor(async () => (await request(writerBase, "GET", "/dav/locked-probe.txt")).status === 200, 5_000, "writer index to include the file");
+        await store.locateOrCreate();
 
-        const metaChannel = writer.getMetadataChannel();
-        await writer.shutdown();
+        let refused: unknown;
+        try {
+            await store.acquireLease(undefined, { allowReadIndex: false });
+        } catch (err) {
+            refused = err;
+        }
+        assert.ok(refused instanceof DiFSIndexLockedError, "a normal writer is still refused: " + String(refused));
 
-        // Simulate the other process: a fresh, live lock line in the metadata message.
-        const messages = await metaChannel.messages.fetch({ limit: 1 });
-        const metaMessage = [...messages.values()][0];
-        await metaMessage.edit({ content: withDiFSIndexLockLine(metaMessage.content, lockRecord({ token: "other-process" })) });
-
-        // Second process with --allow-read-index must not take the lease, wait on it, or fail.
-        const reader = await bootWithClient(handle.client, {
-            ...DEFAULT_BOOT_PARAMS,
-            stagingDirectory,
-            allowReadIndex: true,
-            startWebdavServer: false,
-            indexLockSettleMs: 0,
-        });
-        assert.is(reader.isIndexReadOnly(), true, "reader runs read-only");
-        assert.is(reader.getDiFS().exists("/locked-probe.txt"), true, "reader loaded the existing index");
-        await reader.shutdown();
+        const lease = await store.acquireLease(undefined, { allowReadIndex: true });
+        assert.is(lease.mode, "write", "forced start is a normal writer, not a read-only inspection");
+        assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "it does not steal the foreign lock line");
+        await lease.release();
+        assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "release leaves the foreign lock alone");
     } finally {
-        await handle.discord.stop();
-        fs.rmSync(stagingDirectory, { recursive: true, force: true });
+        clearInterval(heartbeat);
     }
 });
 

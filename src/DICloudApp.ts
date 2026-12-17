@@ -56,9 +56,9 @@ export interface DICloudAppOptions extends ClientOptions {
     snapshots?: Partial<SnapshotOptions>;
 
     /**
-     * Load the index read-only for inspection instead of taking the writer lease
-     * (`--allow-read-index`): no servers, no staging, no saves. A second process may only see
-     * this index through that mode.
+     * Start even if another process holds the index lock (`--allow-read-index`): the servers run
+     * and every file operation works as usual. If the lease is free it is claimed normally; if it
+     * is held, this process starts in forced write mode and does not own the di-lock line.
      */
     allowReadIndex?: boolean;
     /** Settle pause between claiming the Discord index lock and verifying it stuck, in ms. Tests pass 0. */
@@ -206,7 +206,7 @@ export default class DICloudApp {
                 getTreeSizeBytes: () => this.fs?.getTreeSizeRecursive("/") ?? 0,
                 saveToDriveFallback: () => this.saveToDrive(),
                 onFallbackLoaded: () => {
-                    if (!this.cleanupMode) {
+                    if (!this.cleanupMode && !this.indexReadOnly) {
                         this.markForUpload();
                     }
                 },
@@ -313,26 +313,26 @@ export default class DICloudApp {
         Log.info("Initializing DICloud...");
         await this.waitForReady();
         Log.info("Client authenticated...")
-        const readOnlyRequested = this.allowReadIndexRequested;
-        if (readOnlyRequested) {
-            Log.info("Read-only index mode (--allow-read-index): the single-writer lease is not acquired and may be held by another process.");
+        const forcedStart = this.allowReadIndexRequested;
+        if (forcedStart) {
+            Log.info("--allow-read-index: if another process holds the index lock, the server starts anyway in forced write mode.");
         }
-        await this.preload(!readOnlyRequested);
+        await this.preload();
         await this.snapshotsReady;
         // Locate before locking: for the Discord backend the lock claim lives in the metadata
         // message's content, so locating first identifies the message the lease must claim.
-        this.indexLocation = await this.indexStore.locateOrCreate({ createIfMissing: !readOnlyRequested });
+        this.indexLocation = await this.indexStore.locateOrCreate();
         // Start downloading the index image now so the transfer overlaps the lease claim (its
         // settle pause included); a refused boot wastes one read-only download and nothing else.
         // The claim edits only the message content, never the attachment being downloaded here.
         const startedLoad = this.indexStore.load(this.indexLocation);
         startedLoad.catch(() => undefined); // awaited below; this only prevents an unhandled rejection if the lease fails first
-        this.installIndexLease(await this.indexStore.acquireLease(this.indexLocation, { allowReadIndex: readOnlyRequested }));
+        this.installIndexLease(await this.indexStore.acquireLease(this.indexLocation, { allowReadIndex: forcedStart }));
         if (this.indexReadOnly) {
-            // Read-only index inspection (`--allow-read-index`): load only. No staging area (it
-            // would clear the writer process's folder), no deletion ticker, no snapshot rotation
-            // races with the writer, and saves are refused by the metadata store.
-            this.cleanupMode = true;
+            // Read-only index (`--allow-read-index`): load only. No staging area (it would clear
+            // the writer process's folder), no deletion ticker, no snapshot rotation races with
+            // the writer, and saves are refused by the metadata store. Servers still start and
+            // serve reads; writes are refused by DiFS with a read-only error.
             await this.loadIndexFromStore(startedLoad);
             this.auditIndexAfterLoad();
             Log.info("DICloud initialized read-only, files loaded: ", Object.keys(this.fs.toJSON()).length);
@@ -460,7 +460,7 @@ export default class DICloudApp {
         // chunks would look orphaned) — unless it was asked for read-only inspection.
         this.indexLocation = await this.indexStore.locateOrCreate({ createIfMissing: false });
         if (this.allowReadIndexRequested) {
-            Log.info("Read-only cleanup: the single-writer lease is not acquired and may be held by another process.");
+            Log.info("--allow-read-index with --clean: report-only scan; nothing will be deleted.");
         }
         // As in init(): the index download overlaps the lease claim instead of following it.
         const startedLoad = this.indexStore.load(this.indexLocation);
@@ -604,7 +604,7 @@ export default class DICloudApp {
     private async tick() {
         // The core coordinates provider work; each provider paces its own deletion queue.
         await this.dfs.tick();
-        if (this.repairService && !this.cleanupMode) {
+        if (this.repairService && !this.cleanupMode && !this.indexReadOnly) {
             await this.repairService.processDue().catch((err) => Log.error("NAS repair scan failed", err));
         }
     }
@@ -735,8 +735,14 @@ export default class DICloudApp {
         await this.copies.stop();
         await this.staging.stop(this.shutdownGraceMs);
         await this.downloadStaging.stop();
-        if (this.cleanupMode || this.bootFailed) {
-            Log.info("Cleanup/failed-boot mode: metadata is left untouched.");
+        if (this.cleanupMode || this.indexReadOnly || this.bootFailed) {
+            Log.info(
+                this.cleanupMode
+                    ? "Cleanup mode: metadata is left untouched."
+                    : this.indexReadOnly
+                        ? "Read-only index mode: metadata is left untouched."
+                        : "Failed boot: metadata is left untouched.",
+            );
         } else {
             try {
                 await this.saveFiles(false, saveToDfive);

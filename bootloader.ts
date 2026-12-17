@@ -76,8 +76,9 @@ export interface IBootParams {
     /** With `clean`, actually delete the orphaned attachments instead of only printing them (`--confirm-clean`). */
     cleanConfirm?: boolean;
     /**
-     * Load the filesystem index read-only (`--allow-read-index`): the way a second process may look
-     * at an index another process owns. No servers start in this mode.
+     * Start even if another process holds the filesystem index lock (`--allow-read-index`).
+     * The server and all file operations run normally; this process just does not own the
+     * di-lock line in that case (the flag explicitly accepts the concurrent-writer risk).
      */
     allowReadIndex?: boolean;
     /** Settle pause between claiming the Discord index lock and verifying it stuck, in ms. Tests pass 0. */
@@ -291,9 +292,9 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         Log.info("Clean mode: WebDAV, the web panel and uploads will not start.");
         try {
             await app.initCleanup();
-            const remove = params.cleanConfirm && !app.isIndexReadOnly();
-            if (params.cleanConfirm && app.isIndexReadOnly()) {
-                Log.warn("--confirm-clean is ignored in read-only index mode (--allow-read-index): nothing will be deleted.");
+            const remove = params.cleanConfirm && !params.allowReadIndex;
+            if (params.cleanConfirm && params.allowReadIndex) {
+                Log.warn("--confirm-clean is ignored with --allow-read-index: the clean scan is report-only, nothing will be deleted.");
             }
             await reportOrphanedAttachments(app, { remove });
         } catch (err) {
@@ -316,10 +317,10 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
     }
 
     if (params.allowReadIndex) {
-        Log.info("Read-only index mode (--allow-read-index): no servers will start.");
+        Log.info("--allow-read-index: forced start enabled; if another process holds the index lock, the server still starts and writes are allowed.");
     }
 
-    if (params.startWebdavServer && !params.allowReadIndex) {
+    if (params.startWebdavServer) {
         const web = express();
 
         // Before the auth middleware: preflights must not be answered with 401.
@@ -520,16 +521,20 @@ export async function envBoot() {
         tlsKey: tlsKey || undefined,
         tlsCert: tlsCert || undefined,
         tlsChain: tlsChain || undefined,
-        startWebdavServer: !clean && !allowReadIndex,
+        startWebdavServer: !clean,
         clean,
         cleanConfirm: clean && confirmClean,
         allowReadIndex,
     });
 
-    if (clean || allowReadIndex) {
-        // The scan/inspection is synchronous from the caller's point of view: release the gateway and exit afterwards.
+    if (clean) {
+        // The scan is synchronous from the caller's point of view: release the gateway and exit afterwards.
         await app.shutdown();
         process.exit(0);
+    }
+
+    if (allowReadIndex) {
+        Log.info("--allow-read-index: starting normally; a held index lock does not block startup.");
     }
 
     // Graceful stop on SIGINT/SIGTERM (Ctrl+C, `docker stop`, systemd): without a handler the process
