@@ -12,6 +12,7 @@ import { reportOrphanedAttachments } from "./src/cleanup/OrphanedAttachments.js"
 import Log from "./src/Log.js";
 import { v2 as webdav } from "webdav-server/"
 import express from "express";
+import type { NextFunction, Request, Response } from "express";
 import https from "node:https";
 import type { Server as HttpServer } from "node:http";
 
@@ -101,6 +102,65 @@ export interface IBootParamsParsed extends IBootParams {
 }
 
 export const REQUEST_TIMEOUT_MS = 60 * 60 * 1000 * 24; // 24 hours timeout - for long going uploads?
+
+
+/**
+ * CORS for browser clients.
+ *
+ * Must be mounted before the USERS auth middleware: preflight OPTIONS requests do not carry
+ * credentials, and an auth 401 would otherwise fail the preflight. Preflights are answered here for
+ * every path; non-preflight OPTIONS for the WebDAV mount is left to webdav-server, which uses it for
+ * discovery and must keep advertising DAV/Allow.
+ *
+ * Default: allow every origin. Current auth is HTTP Basic, which is sent as the `Authorization`
+ * request header (allowed below), so `credentials: 'include'` is not required. If cookie-based
+ * auth / `credentials: 'include'` is added later, set CORS_ALLOW_CREDENTIALS=true and an explicit
+ * CORS_ORIGINS list; a wildcard with credentials is rejected (the browser would not accept it
+ * anyway).
+ */
+function corsMiddleware(webdavPath: string) {
+    const origins = (process.env.CORS_ORIGINS ?? "*").split(",").map((origin) => origin.trim()).filter(Boolean);
+    const allowAllOrigins = origins.length === 1 && origins[0] === "*";
+    const allowCredentials = process.env.CORS_ALLOW_CREDENTIALS === "true";
+    // "*" with credentials is invalid for the browser; require an explicit origin list then.
+    const wildcardOrigin = allowAllOrigins && !allowCredentials;
+    const davPath = webdavPath ? "/" + webdavPath.replace(/^\/+|\/+$/g, "") : null;
+
+    return (req: Request, res: Response, next: NextFunction): void => {
+        const origin = req.headers.origin;
+        if (origin) {
+            let allowOrigin: string | undefined;
+            if (wildcardOrigin) {
+                allowOrigin = "*";
+            } else if (origins.includes(origin)) {
+                allowOrigin = origin;
+            }
+            if (allowOrigin) {
+                res.setHeader("Access-Control-Allow-Origin", allowOrigin);
+                res.vary("Origin");
+                if (allowCredentials) {
+                    res.setHeader("Access-Control-Allow-Credentials", "true");
+                }
+            }
+        }
+
+        res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, PUT, POST, DELETE, OPTIONS");
+        res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-Length, Overwrite, Depth, DAV, If, Lock-Token, Timeout, Range, If-Match, If-None-Match, If-Modified-Since");
+        res.setHeader("Access-Control-Expose-Headers", "ETag, Last-Modified, Content-Range, Accept-Ranges, X-Uncompressed-Size");
+        res.setHeader("Access-Control-Max-Age", "86400");
+
+        if (req.method === "OPTIONS") {
+            const isPreflight = !!req.headers["access-control-request-method"];
+            const isWebdav = davPath !== null && (req.path === davPath || req.path.startsWith(davPath + "/"));
+            if (isPreflight || !isWebdav) {
+                // Preflight success; the actual request is handled by the routes below.
+                res.status(204).end();
+                return;
+            }
+        }
+        next();
+    };
+}
 
 
 /**
@@ -261,6 +321,9 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 
     if (params.startWebdavServer && !params.allowReadIndex) {
         const web = express();
+
+        // Before the auth middleware: preflights must not be answered with 401.
+        web.use(corsMiddleware(params.webdavPath || "dav"));
 
         const serverLaunchOptions: ServerOptions = {
             port: params.webdavPort,

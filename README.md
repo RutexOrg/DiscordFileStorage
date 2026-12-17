@@ -120,6 +120,19 @@ Rclone http endpoint: http://localhost:3000/http
 # Web panel uploads
 Simple web UI is started with the server. Open the web panel in a browser (``http://localhost:3000/``). Panel implements basics operations and now has been tested and developed only for desktop navigation. 
 
+### Browser uploads and CORS
+
+The panel uploads with a raw-body ``PUT`` (not ``multipart/form-data``; the body must be the file bytes):
+
+```js
+await fetch("/api/upload?path=" + encodeURIComponent("/folder/file.bin"), {
+    method: "PUT",
+    body: file, // File/Blob bytes, not FormData
+});
+```
+
+A separate frontend on another origin works out of the box: CORS is enabled by default for all origins and allows ``Authorization``, so HTTP Basic auth via ``USERS`` works from browser JavaScript. No client-side library can bypass CORS — the server has to allow it. If you use cookies / ``credentials: 'include'``, set ``CORS_ALLOW_CREDENTIALS=true`` and an explicit ``CORS_ORIGINS`` list (see ``.env.example``).
+
 # rclone (HTTP endpoint)
 The server exposes a plain-HTTP endpoint that [rclone's ``http`` backend](https://rclone.org/http/) can read, so DICloud can be used as a normal rclone remote for downloads, syncs-to-local and size/listing checks.
 - the dedicated mount, by default ``http://localhost:3000/http/`` (configurable with ``HTTP_PATH``, set it to ``none`` to disable the mount);
