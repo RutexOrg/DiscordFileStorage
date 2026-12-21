@@ -107,7 +107,15 @@ export interface DiFSStartedWrite {
  *    transport — including appends and resume-at-offset, which are seeded rewrites.
  */
 export default class DiFS {
+    /** Open read handles (downloads, ZIP entries, staged-copy reads); kept so deletions can wait. */
+    private activeReadHandles = 0;
+
     constructor(private readonly host: IDiFSHost) {}
+
+    /** True while any read handle returned by `openRead`/`openReadSnapshot` is still open. */
+    public get hasActiveReads(): boolean {
+        return this.activeReadHandles > 0;
+    }
 
     /* ----------------------------------------------------------------------------------------- */
     /* Paths, guards, classification                                                             */
@@ -490,13 +498,21 @@ export default class DiFS {
                         ? sliceByteRange(raw, options.range.start, options.range.end - options.range.start + 1)
                         : raw;
                     Log.info("[DiFS]", "Serving the staged copy: " + fp);
+                    this.activeReadHandles++;
+                    let closed = false;
                     return {
                         stream,
                         size: live.finalSize,
                         modified: new Date(live.createdAt),
                         etag: "upload-" + live.id,
                         fromStaged: true,
-                        close: () => stream.destroy(),
+                        close: () => {
+                            if (!closed) {
+                                closed = true;
+                                this.activeReadHandles--;
+                            }
+                            stream.destroy();
+                        },
                     };
                 } catch {
                     // The commit won the race and removed the staged file: fall through to the
@@ -541,10 +557,14 @@ export default class DiFS {
         if (chunkRefs.length > 0) {
             provider.pinChunkMessages(chunkRefs);
         }
+        this.activeReadHandles++;
         let released = false;
         const release = () => {
-            if (!released && chunkRefs.length > 0) {
+            if (!released) {
                 released = true;
+                this.activeReadHandles--;
+            }
+            if (chunkRefs.length > 0) {
                 provider.unpinChunkMessages(chunkRefs);
             }
         };

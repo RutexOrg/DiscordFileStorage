@@ -597,11 +597,24 @@ export default class DICloudApp {
         this.metadataStore.markDirty();
     }
 
+    /** True when the app is idle: no live uploads, no background copies and no open reads/downloads. */
+    public isBusy(): boolean {
+        return this.staging.hasLiveUploads()
+            || this.copies.hasActiveCopies()
+            || this.dfs.hasActiveReads;
+    }
+
     /**
      * Handler for the tick interval. This will delete messages from the deletion queue.
      * Queue is used to prevent ratelimiting and blocking the bot from doing other things.
+     * Deletions are skipped entirely while real work (upload/copy/download) is active: mass cleanup
+     * competes for Discord REST and can starve new chunk uploads (observed as "uploads only start
+     * after the deletion queue emptied"). The queue simply resumes on the next idle tick.
      */
     private async tick() {
+        if (this.isBusy()) {
+            return;
+        }
         // The core coordinates provider work; each provider paces its own deletion queue.
         await this.dfs.tick();
         if (this.repairService && !this.cleanupMode && !this.indexReadOnly) {

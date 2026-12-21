@@ -519,6 +519,11 @@ export default class StagingArea {
         return [...this.sessions.values()].filter((session) => !session.isTerminal);
     }
 
+    /** True while at least one upload (staged or direct) is still running in this process. */
+    public hasLiveUploads(): boolean {
+        return this.live().length > 0;
+    }
+
     private onTerminal(session: IUploadSession, error?: Error): void {
         if (this.slots.get(session.targetPath) === session) {
             this.slots.delete(session.targetPath);

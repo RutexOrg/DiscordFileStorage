@@ -139,6 +139,11 @@ export default class CopyService {
         return { overwritten: prepared.overwritten, sessions, settled: prepared.settled };
     }
 
+    /** True while at least one background copy pipe is still feeding a destination session. */
+    public hasActiveCopies(): boolean {
+        return this.activePipes.size > 0;
+    }
+
     /** Aborts every background pipe (used on shutdown; the sessions' rollback removes the placeholders). */
     public async stop(): Promise<void> {
         this.stopped = true;
