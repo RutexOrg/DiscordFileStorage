@@ -74,7 +74,8 @@ export default class StagingArea {
     private closed = false;
 
     constructor(options: Partial<StagingOptions> | undefined, private readonly provider: BaseProvider) {
-        this.options = { ...DEFAULT_STAGING_OPTIONS, ...(options ?? {}) };
+        this.options = { ...DEFAULT_STAGING_OPTIONS };
+        if (options) for (const [key, value] of Object.entries(options)) if (value !== undefined) (this.options as any)[key] = value;
         this.directory = this.options.directory;
     }
 

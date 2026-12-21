@@ -4,7 +4,6 @@ import os from "os";
 import path from "path";
 import { Readable } from "stream";
 import { pipeline } from "stream/promises";
-import { ChannelType } from "discord.js";
 import { gcm } from "@noble/ciphers/aes";
 
 import { assert } from "./assert";
@@ -21,7 +20,7 @@ import {
     providerOfLocator,
 } from "../src/provider/chunkModel.js";
 import { LocalFileIndexStore, StubIndexStore, UnsupportedIndexStoreError } from "../src/fs/IndexStore.js";
-import { bootWithClient } from "../bootloader.js";
+import { bootWithProvider } from "../bootloader.js";
 import { createFakeDiscordClient } from "../src/testing/FakeDiscordClient.js";
 
 const stubApp = { password: "group-test-password" };
@@ -330,8 +329,8 @@ async function seedAuditDiscord(chunk: { id: string; size: number; providerId?: 
     const handle = createFakeDiscordClient();
     const { discord } = handle;
     await discord.start();
-    const filesChannel = discord.createChannel(DEFAULT_BOOT_PARAMS.guildId, { name: DEFAULT_BOOT_PARAMS.filesChannelName, type: ChannelType.GuildText });
-    const metaChannel = discord.createChannel(DEFAULT_BOOT_PARAMS.guildId, { name: DEFAULT_BOOT_PARAMS.metaChannelName, type: ChannelType.GuildText });
+    const filesChannel = discord.createChannel(DEFAULT_BOOT_PARAMS.guildId, { name: DEFAULT_BOOT_PARAMS.filesName, type: 0 });
+    const metaChannel = discord.createChannel(DEFAULT_BOOT_PARAMS.guildId, { name: DEFAULT_BOOT_PARAMS.metaName, type: 0 });
     const chunkData = Buffer.from("alive");
     const message = await discord.sendMessage(filesChannel.id, { files: [{ attachment: chunkData, name: "1-alive.bin" }] });
     const resolved = {
@@ -356,14 +355,14 @@ test("boot refuses an index whose only copy is on a disabled provider, and boots
     const damaged = await seedAuditDiscord({ id: "telegram:REAL", size: 5 });
     let refused: unknown;
     try {
-        await bootWithClient(damaged.client, {
+        await bootWithProvider({
             ...DEFAULT_BOOT_PARAMS,
             startWebdavServer: false,
             stagingDirectory: tempDir("dicloud-audit-staging-"),
             stagingFallbackDirectories: [],
             snapshotDirectory: tempDir("dicloud-audit-snapshots-"),
             indexLockSettleMs: 0,
-        });
+        }, damaged.client);
     } catch (err) {
         refused = err;
     } finally {
@@ -375,7 +374,7 @@ test("boot refuses an index whose only copy is on a disabled provider, and boots
         id: "telegram:missing", size: 5,
         subChunks: [{ id: "REAL", size: 5 }],
     });
-    const app = await bootWithClient(degraded.client, {
+    const app = await bootWithProvider({
         ...DEFAULT_BOOT_PARAMS,
         startWebdavServer: false,
         stagingDirectory: tempDir("dicloud-audit-staging-"),
@@ -385,7 +384,7 @@ test("boot refuses an index whose only copy is on a disabled provider, and boots
         // Grouped chunks (top copy on a disabled provider, complete subChunk copy on Discord)
         // are served by the composite routing over its members.
         storageProviders: [{ id: "discord", mode: "single" }],
-    });
+    }, degraded.client);
     try {
         assert.is(app.getProviderStats().audit.degraded, 1);
         const data = Buffer.concat(await (async () => {
@@ -410,7 +409,7 @@ test("boot reads an intermediate-format index (separate providerId field) and dr
         id: "telegram-missing", size: 5, providerId: "telegram",
         subChunks: [{ id: "REAL", size: 5, providerId: "discord" }],
     });
-    const app = await bootWithClient(legacy.client, {
+    const app = await bootWithProvider({
         ...DEFAULT_BOOT_PARAMS,
         startWebdavServer: false,
         stagingDirectory: tempDir("dicloud-legacy-audit-staging-"),
@@ -418,7 +417,7 @@ test("boot reads an intermediate-format index (separate providerId field) and dr
         snapshotDirectory: tempDir("dicloud-legacy-audit-snapshots-"),
         indexLockSettleMs: 0,
         storageProviders: [{ id: "discord", mode: "single" }],
-    });
+    }, legacy.client);
     try {
         assert.is(app.getProviderStats().audit.degraded, 1, "boots as degraded, not damaged");
         const chunk = app.getFs().getFile("/alive.bin").chunks[0];
@@ -478,8 +477,8 @@ test("an old-format index (no new IFile fields at all) boots and reads plain and
     const handle = createFakeDiscordClient();
     const { discord } = handle;
     await discord.start();
-    const filesChannel = discord.createChannel(DEFAULT_BOOT_PARAMS.guildId, { name: DEFAULT_BOOT_PARAMS.filesChannelName, type: ChannelType.GuildText });
-    const metaChannel = discord.createChannel(DEFAULT_BOOT_PARAMS.guildId, { name: DEFAULT_BOOT_PARAMS.metaChannelName, type: ChannelType.GuildText });
+    const filesChannel = discord.createChannel(DEFAULT_BOOT_PARAMS.guildId, { name: DEFAULT_BOOT_PARAMS.filesName, type: 0 });
+    const metaChannel = discord.createChannel(DEFAULT_BOOT_PARAMS.guildId, { name: DEFAULT_BOOT_PARAMS.metaName, type: 0 });
     const plainMsg = await discord.sendMessage(filesChannel.id, { files: [{ attachment: plainData, name: "1-plain.bin" }] });
     const secretMsg = await discord.sendMessage(filesChannel.id, { files: [{ attachment: secretStored, name: "1-secret.bin.enc" }] });
     const stamp = new Date().toISOString();
@@ -503,7 +502,7 @@ test("an old-format index (no new IFile fields at all) boots and reads plain and
         files: [{ attachment: Buffer.from(JSON.stringify(metadata)), name: "discordfs.json" }],
     });
 
-    const app = await bootWithClient(handle.client, {
+    const app = await bootWithProvider({
         ...DEFAULT_BOOT_PARAMS,
         startWebdavServer: false,
         stagingDirectory: tempDir("dicloud-oldformat-staging-"),
@@ -512,7 +511,7 @@ test("an old-format index (no new IFile fields at all) boots and reads plain and
         indexLockSettleMs: 0,
         encryptPassword: password,
         chunkSize,
-    });
+    }, handle.client);
     try {
         assert.is(app.getFs().getFile("/secret.bin").encryptionRecordPlainSize, undefined);
         const readViaDiFS = async (p: string) => {

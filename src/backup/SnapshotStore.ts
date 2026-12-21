@@ -46,7 +46,8 @@ export default class SnapshotStore {
     private sequence = 0;
 
     constructor(options?: Partial<SnapshotOptions>) {
-        this.options = { ...DEFAULT_SNAPSHOT_OPTIONS, ...(options ?? {}) };
+        this.options = { ...DEFAULT_SNAPSHOT_OPTIONS };
+        if (options) for (const [key, value] of Object.entries(options)) if (value !== undefined) (this.options as any)[key] = value;
         if (!Number.isFinite(this.options.keep) || this.options.keep < 1) {
             this.options.keep = DEFAULT_SNAPSHOT_OPTIONS.keep;
         }

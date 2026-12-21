@@ -51,7 +51,7 @@ export async function scanOrphanedAttachments(app: DICloudApp): Promise<IOrphanS
         }
     }
 
-    const channel = app.getFilesChannel();
+    const channel = app.getRuntime().getFilesChannel?.();
     if (!channel) {
         Log.warn("[clean] Files channel is missing, no attachments to scan");
         return {
@@ -70,7 +70,7 @@ export async function scanOrphanedAttachments(app: DICloudApp): Promise<IOrphanS
         referencedChunks.size + " referenced chunk messages",
     );
 
-    const messages = await app.getAllMessages(channel.id);
+    const messages = await app.getRuntime().getAllMessages?.(channel.id) ?? [];
     const orphans: IOrphanedAttachment[] = [];
     const orphanedMessageIds = new Set<string>();
     let attachmentCount = 0;
@@ -86,7 +86,9 @@ export async function scanOrphanedAttachments(app: DICloudApp): Promise<IOrphanS
         }
 
         orphanedMessageIds.add(message.id);
-        for (const attachment of message.attachments.values()) {
+        const attachment = message.attachments.first();
+        if (!attachment) continue;
+        for (const _ of [attachment]) {
             Log.info(
                 "[clean] Orphaned attachment: " + attachment.name +
                 " (message " + message.id + ", " + attachment.size + " bytes)",

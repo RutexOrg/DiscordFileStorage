@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
-import { Client, GatewayIntentBits } from "discord.js";
 import DICloudApp, { type DICloudProviderConfig } from "./src/DICloudApp.js";
+import { DiscordRuntime } from "./src/provider/DiscordRuntime.js";
 import type { StagingOptions } from "./src/staging/types.js";
 import type { SnapshotOptions } from "./src/backup/SnapshotStore.js";
 import WebdavServer, { ServerOptions } from "./src/webdav/WebdavServer.js";
@@ -22,11 +22,11 @@ export interface IUserRecord {
     password: string;
 }
 
-export interface IBootParams {
+export interface IConfig {
     token: string;
     guildId: string;
-    filesChannelName: string;
-    metaChannelName: string;
+    filesName: string;
+    metaName: string;
     webdavPort: number;
     startWebdavServer: boolean;
     enableHttps?: boolean;
@@ -53,6 +53,10 @@ export interface IBootParams {
     /** Provider chunk size in bytes (tests use small values to exercise multi-chunk logic). */
     chunkSize?: number;
 
+    /** Pre-built staging options (optional; bootPrecheck fills these from the flat staging* fields). */
+    staging?: Partial<StagingOptions>;
+    /** Pre-built snapshot options (optional; bootPrecheck fills these from the flat snapshot* fields). */
+    snapshots?: Partial<SnapshotOptions>;
     /** WebDAV mount path (without leading slash). Defaults to "dav". */
     webdavPath?: string;
 
@@ -98,7 +102,7 @@ export interface IBootParams {
     indexLocalPath?: string;
 }
 
-export interface IBootParamsParsed extends IBootParams {
+export interface IConfigParsed extends IConfig {
     usersParsed: IUserRecord[];
 }
 
@@ -169,7 +173,7 @@ function corsMiddleware(webdavPath: string) {
  * @param params - params to check
  * @returns - parsed params. 
  */
-function bootPrecheck(params: IBootParams): IBootParamsParsed {
+function bootPrecheck(params: IConfig): IConfigParsed {
 
     // Encryption is on exactly when a password is set.
     if (params.encryptPassword) {
@@ -198,7 +202,7 @@ function bootPrecheck(params: IBootParams): IBootParamsParsed {
         throw new Error("SNAPSHOT_KEEP env variable is set to < 1. Please set it to at least 1.");
     }
 
-    if (params.metaChannelName.toLowerCase() === params.filesChannelName.toLowerCase()) {
+    if (params.metaName.toLowerCase() === params.filesName.toLowerCase()) {
         throw new Error("META_CHANNEL and FILES_CHANNEL env variables are set to the same value. Please set them to different values.");
     }
 
@@ -220,61 +224,65 @@ function bootPrecheck(params: IBootParams): IBootParamsParsed {
 }
 
 
-export async function boot(data: IBootParams): Promise<DICloudApp> {
-    // Guilds intent: without it the gateway only sends unavailable-guild stubs in READY and the
-    // channel list has to be REST-fetched after login. With it, GUILD_CREATE (channels included)
-    // arrives during login and preload reads the cache. waitGuildTimeout caps how long `ready`
-    // waits for guilds that never arrive (unavailable in other guilds); DICloudApp falls back to
-    // a REST channel fetch on a cache miss, so a short cap cannot lose our own guild's channels.
-    const client = new Client({
-        intents: [GatewayIntentBits.Guilds, GatewayIntentBits.MessageContent],
-        waitGuildTimeout: 5_000,
+export function createRuntime(client: any, data: IConfig): any {
+    return new DiscordRuntime({
+        discordClient: client,
+        guildId: data.guildId,
+        metaName: data.metaName,
+        filesName: data.filesName,
     });
-    return bootWithClient(client, data);
 }
 
-export async function bootWithClient(client: Client, data: IBootParams): Promise<DICloudApp> {
+export async function boot(data: IConfig): Promise<DICloudApp> {
+    const runtime = new DiscordRuntime({
+        guildId: data.guildId,
+        metaName: data.metaName,
+        filesName: data.filesName,
+    });
+
+    return bootWithProvider(data, runtime);
+}
+
+export async function bootWithProvider(data: IConfig, provider?: any): Promise<DICloudApp> {
+    if (provider && typeof provider.preload !== "function") {
+        provider = new DiscordRuntime({ discordClient: provider, guildId: data.guildId, metaName: data.metaName, filesName: data.filesName });
+    }
+    if (!provider) {
+        provider = new DiscordRuntime({
+                guildId: data.guildId,
+            metaName: data.metaName,
+            filesName: data.filesName,
+        });
+    }
     Log.info(`NodeJS version: ${process.version}`);
     Log.info("Starting DICloud...");
     const params = bootPrecheck(data);
 
-    const staging = Object.fromEntries(
-        Object.entries({
-            enabled: params.stagingEnabled,
-            directory: params.stagingDirectory,
-            fallbackDirectories: params.stagingFallbackDirectories,
-            useRamFs: params.stagingUseRamFs,
-            flushRetryDelayMs: params.stagingFlushRetryDelayMs,
-            idleTimeoutMs: params.uploadIdleTimeoutMs,
-        }).filter(([, value]) => value !== undefined),
-    ) as Partial<StagingOptions>;
-
-    const snapshots = Object.fromEntries(
-        Object.entries({
-            enabled: params.snapshotEnabled,
-            directory: params.snapshotDirectory,
-            keep: params.snapshotKeep,
-        }).filter(([, value]) => value !== undefined),
-    ) as Partial<SnapshotOptions>;
-
-    const app = new DICloudApp({
-        intents: [
-            GatewayIntentBits.Guilds,
-            GatewayIntentBits.MessageContent,
-        ],
-        // See boot(): bound the ready wait for never-arriving guilds; preload REST-fetches on a cache miss.
-        waitGuildTimeout: 5_000,
-        filesChannelName: params.filesChannelName,
-        metaChannelName: params.metaChannelName,
+    let app: DICloudApp;
+    try {
+        app = new DICloudApp({
+        filesName: params.filesName,
+        guildId: params.guildId,
+        metaName: params.metaName,
 
         encryptPassword: params.encryptPassword,
 
         saveTimeout: params.saveTimeout,
         saveToDisk: params.saveToDisk,
 
-        discordClient: client,
-        staging,
-        snapshots,
+        staging: {
+            enabled: params.stagingEnabled,
+            directory: params.stagingDirectory,
+            fallbackDirectories: params.stagingFallbackDirectories,
+            useRamFs: params.stagingUseRamFs,
+            flushRetryDelayMs: params.stagingFlushRetryDelayMs,
+            idleTimeoutMs: params.uploadIdleTimeoutMs,
+        },
+        snapshots: {
+            enabled: params.snapshotEnabled,
+            directory: params.snapshotDirectory,
+            keep: params.snapshotKeep,
+        },
         chunkSize: params.chunkSize,
         allowReadIndex: params.allowReadIndex,
         indexLockSettleMs: params.indexLockSettleMs,
@@ -283,7 +291,11 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
         encryptionRecordPlainSize: params.encryptionRecordPlainSize,
         indexProvider: params.indexProvider,
         indexLocalPath: params.indexLocalPath,
-    }, params.guildId);
+    }, provider);
+    } catch (err) {
+        DICloudApp.instance = undefined;
+        throw err;
+    }
 
     Log.info("Logging in...");
     await app.login(params.token);
@@ -402,12 +414,13 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
                 httpServer = web.listen(params.webdavPort, () => {
                     Log.info("WebDAV server started at port", params.webdavPort);
                     app.setHttpServer(httpServer);
+                    httpServer.requestTimeout = REQUEST_TIMEOUT_MS;
+                    httpServer.headersTimeout = REQUEST_TIMEOUT_MS;
                     resolve();
                 }).on("error", (err: Error) => {
                     reject(err);
                 }) as HttpServer;
-                httpServer.requestTimeout = REQUEST_TIMEOUT_MS;
-                httpServer.headersTimeout = REQUEST_TIMEOUT_MS;
+
             }
         });
 
@@ -424,8 +437,6 @@ export async function bootWithClient(client: Client, data: IBootParams): Promise
 
         app.setWebdavServer(webdavServer);
         const baseUrl = (params.enableHttps ? "https" : "http") + "://localhost:" + (app.getHttpPort() ?? params.webdavPort);
-        // Same normalization registerWebPanel applies to HTTP_PATH: no dedicated mount (empty, or
-        // the WebDAV path itself) means rclone/curl use the root endpoint instead.
         const httpMount = (params.httpPath ?? "http").replace(/^\/+|\/+$/g, "");
         const httpUrl = httpMount && httpMount !== relativePath ? baseUrl + "/" + httpMount + "/" : baseUrl + "/";
         Log.info([
@@ -464,8 +475,8 @@ export async function envBoot() {
     }
     const token = getEnv("TOKEN", "Please set the TOKEN to your bot token");
     const guildId = getEnv("GUILD_ID", "Please set the GUILD_ID to your guild id");
-    const filesChannelName = getEnv("FILES_CHANNEL", "Please set the FILES_CHANNEL to your files channel name", "string", "files");
-    const metaChannelName = getEnv("META_CHANNEL", "Please set the META_CHANNEL to your meta channel name", "string", "meta");
+    const filesName = getEnv("FILES_CHANNEL", "Please set the FILES_CHANNEL to your files channel name", "string", "files");
+    const metaName = getEnv("META_CHANNEL", "Please set the META_CHANNEL to your meta channel name", "string", "meta");
 
     const webdavPort = getEnv("PORT", "Please set the PORT to your webdav server port", "number", 3000) as number;
 
@@ -484,24 +495,24 @@ export async function envBoot() {
     const zipConcurrency = getEnv("ZIP_CONCURRENCY", "Max concurrent streams while building a ZIP", "number", 5) as number;
 
     const snapshotEnabled = getEnv("SNAPSHOT_ENABLED", "Back up the filesystem image on boot and shutdown", "boolean", true) as boolean;
-    const snapshotDirectory = getEnv("SNAPSHOT_DIRECTORY", "Folder for filesystem image backups; empty picks a persistent folder automatically", "string", "") as string;
+    const snapshotDirectory = getEnv("SNAPSHOT_DIRECTORY", "Folder for filesystem image backups; empty picks a persistent folder automatically", "string", undefined) as string;
     const snapshotKeep = getEnv("SNAPSHOT_KEEP", "How many filesystem image backups to keep", "number", 25) as number;
 
     const webdavPath = getEnv("WEBDAV_PATH", "WebDAV mount path (without leading slash)", "string", "dav") as string;
     const httpPathSetting = getEnv("HTTP_PATH", "Plain-HTTP (rclone) mount path (without leading slash), none disables the dedicated mount", "string", "http") as string;
     const httpPath = httpPathSetting.toLowerCase() === "none" ? "" : httpPathSetting;
 
-    const tlsKey = getEnv("TLS_KEY", "TLS private key (PEM content or path to file)", "string", "") as string;
-    const tlsCert = getEnv("TLS_CERT", "TLS certificate (PEM content or path to file)", "string", "") as string;
-    const tlsChain = getEnv("TLS_CHAIN", "TLS CA chain (PEM content or path to file, optional)", "string", "") as string;
+    const tlsKey = getEnv("TLS_KEY", "TLS private key (PEM content or path to file)", "string", undefined) as string;
+    const tlsCert = getEnv("TLS_CERT", "TLS certificate (PEM content or path to file)", "string", undefined) as string;
+    const tlsChain = getEnv("TLS_CHAIN", "TLS CA chain (PEM content or path to file, optional)", "string", undefined) as string;
 
     // Provider composition is code-level for now (boot params / DICloudApp options), deliberately
     // not env-driven: the env boot always runs the historical single Discord provider + Discord index.
     const app = await boot({
         token,
         guildId,
-        filesChannelName,
-        metaChannelName,
+        filesName,
+        metaName,
         webdavPort,
         enableHttps,
         users: users,
@@ -514,13 +525,13 @@ export async function envBoot() {
         stagingUseRamFs,
         zipConcurrency,
         snapshotEnabled,
-        snapshotDirectory: snapshotDirectory || undefined,
+        snapshotDirectory,
         snapshotKeep,
         webdavPath,
         httpPath,
-        tlsKey: tlsKey || undefined,
-        tlsCert: tlsCert || undefined,
-        tlsChain: tlsChain || undefined,
+        tlsKey: tlsKey,
+        tlsCert: tlsCert,
+        tlsChain: tlsChain,
         startWebdavServer: !clean,
         clean,
         cleanConfirm: clean && confirmClean,
@@ -528,7 +539,6 @@ export async function envBoot() {
     });
 
     if (clean) {
-        // The scan is synchronous from the caller's point of view: release the gateway and exit afterwards.
         await app.shutdown();
         process.exit(0);
     }
@@ -537,9 +547,6 @@ export async function envBoot() {
         Log.info("--allow-read-index: starting normally; a held index lock does not block startup.");
     }
 
-    // Graceful stop on SIGINT/SIGTERM (Ctrl+C, `docker stop`, systemd): without a handler the process
-    // would die on the spot, losing the debounced metadata save and the shutdown filesystem backup.
-    // `app.shutdown()` persists the metadata, flushes sealed uploads and writes the shutdown backup.
     installShutdownSignalHandlers(app);
 
     return app;

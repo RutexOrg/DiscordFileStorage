@@ -4,9 +4,9 @@ import path from 'path';
 import http from 'http';
 import { createStorageProvider, type StorageProviderConfig } from './provider/ProviderFactory.js';
 import { IFile } from './file/IFile.js';
-import { ChannelType, Client, ClientOptions, Guild, Message, TextChannel } from 'discord.js';
+import type { IProviderRuntime } from './runtime/IRuntime.js';
+import type { IConfig } from '../bootloader.js';
 import VolumeEx from './file/VolumeEx.js';
-import { printAndExit } from './helper/utils.js';
 import BaseProvider, { type IByteRange } from './provider/BaseProvider.js';
 import WebdavServer from './webdav/WebdavServer.js';
 import StagingArea from './staging/StagingArea.js';
@@ -21,8 +21,7 @@ import type { DiFSIndexLease } from './fs/DiFSIndexLock.js';
 import CompositeProvider, { type ProviderMode, type ProviderRuntimeState } from './provider/CompositeProvider.js';
 import RepairService from './provider/RepairService.js';
 import { auditFileRecoverability, canonicalizeIndexJson, type IBootAuditResult } from './provider/chunkModel.js';
-import { LocalFileIndexStore, StubIndexStore, type IndexStore } from './fs/IndexStore.js';
-import DiscordIndexStore, { fetchAllChannelMessages } from './fs/DiscordIndexStore.js';
+import type { IndexStore } from './fs/IndexStore.js';
 import type { DirectoryJSON } from 'memfs/lib/volume.js';
 import { Readable, Writable } from 'stream';
 import Log from './Log.js';
@@ -30,57 +29,7 @@ import Log from './Log.js';
 /** Storage provider configuration (defined with the provider factory; re-exported for callers). */
 export type DICloudProviderConfig = StorageProviderConfig;
 
-export interface DICloudAppOptions extends ClientOptions {
-    metaChannelName: string;
-    filesChannelName: string;
-
-    /** If set, files are stored encrypted. If not set, files are stored as-is. */
-    encryptPassword?: string;
-
-    saveTimeout: number;
-    saveToDisk: boolean;
-
-    /**
-     * Pre-built discord.js client (including the intents). By default a new `Client` is created from the
-     * remaining options. Tests pass a stand-in here, so no real token or guild is needed.
-     */
-    discordClient?: Client;
-
-    /** Settings of the local staging area used by uploads. Defaults: see DEFAULT_STAGING_OPTIONS. */
-    staging?: Partial<StagingOptions>;
-
-    /** Provider chunk size in bytes. Defaults to the Discord attachment limit; tests pass smaller values. */
-    chunkSize?: number;
-
-    /** Settings of the boot/shutdown filesystem-image backups. Defaults: enabled, automatic folder, keep 10. */
-    snapshots?: Partial<SnapshotOptions>;
-
-    /**
-     * Start even if another process holds the index lock (`--allow-read-index`): the servers run
-     * and every file operation works as usual. If the lease is free it is claimed normally; if it
-     * is held, this process starts in forced write mode and does not own the di-lock line.
-     */
-    allowReadIndex?: boolean;
-    /** Settle pause between claiming the Discord index lock and verifying it stuck, in ms. Tests pass 0. */
-    indexLockSettleMs?: number;
-    /** Set false to skip the index lease entirely (test doubles embedding the app machinery). */
-    indexLockEnabled?: boolean;
-
-    /**
-     * Storage providers for this app. Absent = the historical single Discord provider. When set,
-     * all entries must declare the same mode (single/nas/parallel) or boot refuses; the entries are
-     * composed behind one `CompositeProvider`.
-     */
-    storageProviders?: StorageProviderConfig[];
-    /** Encryption record size for new files written through a composite provider. */
-    encryptionRecordPlainSize?: number;
-    /**
-     * Where the index lives: "discord" (default, the metadata message), "local" (a JSON file, see
-     * `indexLocalPath`), or any other id (a stub that refuses to boot until implemented).
-     */
-    indexProvider?: string;
-    indexLocalPath?: string;
-}
+export type DICloudAppOptions = IConfig;
 
 /**
  * Main class of the DICloud. Most functions are designed to work with webdav.
@@ -88,13 +37,9 @@ export interface DICloudAppOptions extends ClientOptions {
 export default class DICloudApp {
     public static instance: DICloudApp | undefined;
 
-    private guildId: string;
-    private metaChannelName: string;
-    private filesChannelId: string;
     private provider: BaseProvider;
 
     private encryptPassword;
-
 
     private fs!: VolumeEx;
 
@@ -103,13 +48,7 @@ export default class DICloudApp {
     private tickInterval: NodeJS.Timeout | undefined;
     private tickIntervalTime: number = 1000;
 
-
-    private guild!: Guild;
-    private metaChannel!: TextChannel;
-    private filesChannel!: TextChannel;
-
-
-    private discordClient: Client
+    private providerRuntime!: IProviderRuntime;
     private webdavServer?: WebdavServer;
     private httpServer?: http.Server;
 
@@ -123,7 +62,7 @@ export default class DICloudApp {
     private copies: CopyService;
     /** Boot/shutdown backups of the filesystem image on the real filesystem. */
     private snapshots: SnapshotStore;
-    /** Folder probing for the snapshot store, started in the constructor so it overlaps the Discord login. */
+    /** Folder probing for the snapshot store. */
     private readonly snapshotsReady: Promise<void>;
     /** Owns the loaded tree and serialized/debounced persistence of its image. */
     private metadataStore: DiFSMetadataStore;
@@ -151,31 +90,22 @@ export default class DICloudApp {
     /** Set when boot failed partway: shutdown must release everything without saving anything. */
     private bootFailed = false;
 
-    constructor(options: DICloudAppOptions, guildId: string) {
-        this.discordClient = options.discordClient ?? new Client(options);
+    constructor(options: Partial<IConfig>, provider?: IProviderRuntime) {
         if (DICloudApp.instance) {
             throw new Error("DICloud already running");
         }
         DICloudApp.instance = this;
 
-        this.metaChannelName = options.metaChannelName;
-        this.filesChannelId = options.filesChannelName;
-
         this.encryptPassword = options.encryptPassword ?? "";
+        this.saveToDisk = options.saveToDisk ?? false;
 
-
-        this.saveToDisk = options.saveToDisk;
-
-
-        this.guildId = guildId;
-        // Provider assembly lives in the provider layer (`createStorageProvider`): this root only
-        // hands over the Discord client, a files-channel supplier (resolved at preload) and the
-        // encryption credentials. Providers never see this app object, nor DiFS above them.
-        this.provider = createStorageProvider(options.storageProviders, {
-            discordClient: this.discordClient,
-            getDiscordFilesChannel: () => this.filesChannel,
+        if (!provider) {
+            throw new Error("DICloudApp requires a runtime provider");
+        }
+        this.providerRuntime = provider;
+        this.provider = this.providerRuntime.getProvider(options.storageProviders, {
             encryption: { password: this.encryptPassword },
-            discordChunkSize: options.chunkSize,
+            chunkSize: options.chunkSize as any,
             encryptionRecordPlainSize: options.encryptionRecordPlainSize,
         });
         this.staging = new StagingArea(options.staging, this.provider);
@@ -185,43 +115,27 @@ export default class DICloudApp {
         this.snapshots = new SnapshotStore(options.snapshots);
         this.metadataStore = new DiFSMetadataStore({
             persist: (json, saveOptions) => this.persistMetadata(json, saveOptions),
-            debounceMs: options.saveTimeout,
+            debounceMs: options.saveTimeout ?? 30,
             isReadOnly: () => this.indexReadOnly || this.cleanupMode,
         });
         this.allowReadIndexRequested = options.allowReadIndex ?? false;
         this.indexLockEnabled = options.indexLockEnabled ?? true;
-        const indexProviderId = options.indexProvider ?? "discord";
-        if (indexProviderId === "discord") {
-            // The Discord index store owns its metadata message and lease internally; this root
-            // only supplies the client, the (post-preload) metadata channel and three data
-            // callbacks: tree size for the persist message, the drive fallback, dirty-marking
-            // after a fallback recovery.
-            this.indexStore = new DiscordIndexStore({
-                client: this.discordClient,
-                getMetaChannel: () => this.metaChannel,
-                guildId: this.guildId,
-                metaChannelName: this.metaChannelName,
-                settleMs: options.indexLockSettleMs,
-                indexLockEnabled: this.indexLockEnabled,
-                getTreeSizeBytes: () => this.fs?.getTreeSizeRecursive("/") ?? 0,
-                saveToDriveFallback: () => this.saveToDrive(),
-                onFallbackLoaded: () => {
-                    if (!this.cleanupMode && !this.indexReadOnly) {
-                        this.markForUpload();
-                    }
-                },
-            });
-        } else if (indexProviderId === "local") {
-            this.indexStore = new LocalFileIndexStore(
-                options.indexLocalPath ?? path.join(os.tmpdir(), "dicloud", "index.json"),
-            );
-        } else {
-            this.indexStore = new StubIndexStore(indexProviderId);
-        }
+        this.indexStore = this.providerRuntime.createIndexStore({
+            indexProvider: options.indexProvider ?? "discord",
+            indexLocalPath: options.indexLocalPath,
+            guildId: options.guildId,
+            metaName: options.metaName,
+            settleMs: options.indexLockSettleMs,
+            indexLockEnabled: this.indexLockEnabled,
+            getTreeSizeBytes: () => this.fs?.getTreeSizeRecursive("/") ?? 0,
+            saveToDriveFallback: () => this.saveToDrive(),
+            onFallbackLoaded: () => {
+                if (!this.cleanupMode && !this.indexReadOnly) {
+                    this.markForUpload();
+                }
+            },
+        });
         this.dfs = new DiFS(this);
-        // Probe the snapshot folders now: the caller still has the whole Discord login ahead of
-        // it, so this local work (mkdir/statfs per candidate) no longer sits on the boot path.
-        // init()/initCleanup() await the same promise where they used to call snapshots.init().
         this.snapshotsReady = this.snapshots.init();
         if (this.provider instanceof CompositeProvider) {
             const composite = this.provider;
@@ -243,70 +157,16 @@ export default class DICloudApp {
         return this.encryptPassword;
     }
 
-    public getGuild(): Guild {
-        return this.guild;
-    };
-
-    public getMetadataChannel(): TextChannel {
-        return this.metaChannel;
-    }
-
-    public getFilesChannel(): TextChannel {
-        return this.filesChannel;
-    }
-
     /**
      * Waits until boot may proceed: the client emitted `ready` (all guilds received) **or** our own
-     * guild became available with its channels cached — whichever comes first. Waiting for *all*
-     * guilds is wasted time when the bot sits in other, slow or unavailable guilds this process
-     * never uses; the timeout bounds the wait when neither happens (preload then REST-fetches the
-     * channel list, or reports the guild missing).
+     * waits until ready.
      */
     public async waitForReady(): Promise<void> {
-        // The client may already be ready (fast login, stand-in clients): `once` would then wait forever.
-        if (this.discordClient.isReady()) {
-            return;
-        }
-        const targetGuildReady = (): boolean => {
-            const guild = this.discordClient.guilds.cache.get(this.guildId);
-            return !!guild && (guild.available || guild.channels.cache.size > 0);
-        };
-        if (targetGuildReady()) {
-            return;
-        }
-        return new Promise((resolve) => {
-            let timer: NodeJS.Timeout | undefined;
-            const onReady = () => settle();
-            const onGuild = (guild: Guild) => {
-                if (guild.id === this.guildId && targetGuildReady()) {
-                    settle();
-                }
-            };
-            const settle = (): void => {
-                if (timer) {
-                    clearTimeout(timer);
-                }
-                this.discordClient.off("ready", onReady);
-                this.discordClient.off("guildCreate", onGuild);
-                this.discordClient.off("guildAvailable", onGuild);
-                resolve();
-            };
-            this.discordClient.once("ready", onReady);
-            this.discordClient.on("guildCreate", onGuild);
-            this.discordClient.on("guildAvailable", onGuild);
-            timer = setTimeout(settle, this.guildReadyTimeoutMs);
-            timer.unref?.();
-            // Re-check after attaching: the events may have fired between the checks above and now.
-            if (targetGuildReady() || this.discordClient.isReady()) {
-                settle();
-            }
-        });
+        await this.providerRuntime.waitForReady(this.guildReadyTimeoutMs);
     }
 
     public async login(token: string): Promise<void> {
-        const startedAt = Date.now();
-        await this.discordClient.login(token);
-        Log.info("Logged in in " + (Date.now() - startedAt) + " ms");
+        await this.providerRuntime.login(token);
     }
 
     public async init() {
@@ -317,9 +177,10 @@ export default class DICloudApp {
         if (forcedStart) {
             Log.info("--allow-read-index: if another process holds the index lock, the server starts anyway in forced write mode.");
         }
-        await this.preload();
+        await this.providerRuntime.preload(true);
+        this.tickInterval = setInterval(() => { this.tick(); }, this.tickIntervalTime);
         await this.snapshotsReady;
-        // Locate before locking: for the Discord backend the lock claim lives in the metadata
+        // Locate before locking:
         // message's content, so locating first identifies the message the lease must claim.
         this.indexLocation = await this.indexStore.locateOrCreate();
         // Start downloading the index image now so the transfer overlaps the lease claim (its
@@ -445,16 +306,16 @@ export default class DICloudApp {
     }
 
     /**
-     * Loads the guild, the file channels and the metadata without starting the WebDAV server, the web panel,
-     * the upload staging area or the deletion ticker. Used by `--clean`, which only inspects the files channel.
-     * Missing channels are not created: a read-only boot must not change the Discord server.
+     * Loads metadata without starting the WebDAV server, the web panel,
+     * the upload staging area or the deletion ticker.
+     * 
      */
     public async initCleanup() {
         this.cleanupMode = true;
         Log.info("Initializing DICloud for cleanup...");
         await this.waitForReady();
         Log.info("Client authenticated...")
-        await this.preload(false);
+        await this.providerRuntime.preload(false);
         await this.snapshotsReady;
         // Cleanup must not run against an index another process is writing (its in-flight
         // chunks would look orphaned) — unless it was asked for read-only inspection.
@@ -475,87 +336,8 @@ export default class DICloudApp {
     }
 
     /**
-     * Should be called after the bot is ready.
-     * Preloads required data and starts the tick interval.
-     * @param createMissingChannels create the metadata/files channels when they are absent (normal boot only).
-     */
-    private async preload(createMissingChannels = true) {
-        const startedAt = Date.now();
-        // No REST round trips on the happy path: with the Guilds intent the guild and its channels
-        // are already in cache from READY/GUILD_CREATE, which login waited for. (The old
-        // `guilds.fetch()` here hit GET /users/@me/guilds and discarded the result — the cache it
-        // then checked was populated by the gateway all along — and `guild.channels.fetch()`
-        // unconditionally re-downloaded every channel.) A cache miss below falls back to one
-        // authoritative REST fetch before anything is created, so duplicates are impossible.
-        const guild = this.discordClient.guilds.cache.get(this.guildId);
-        if (!guild) {
-            printAndExit("Provided guild not found. Is the bot in the guild?");
-        }
-        this.guild = guild!;
-        Log.info("Guild found: " + (this.guild.name ?? this.guild.id));
-
-        const findChannels = () => {
-            const channels = guild!.channels.cache.filter(channel => channel.type == ChannelType.GuildText);
-            return {
-                meta: channels.find(channel => channel.name == this.metaChannelName) as TextChannel | undefined,
-                files: channels.find(channel => channel.name == this.filesChannelId) as TextChannel | undefined,
-            };
-        };
-        let { meta: metaChannel, files: filesChannel } = findChannels();
-
-        if (!metaChannel || !filesChannel) {
-            Log.info("Channels not in cache, fetching from Discord...");
-            await guild!.channels.fetch();
-            ({ meta: metaChannel, files: filesChannel } = findChannels());
-        }
-
-        if (createMissingChannels) {
-            if (!metaChannel) {
-                Log.info("Creating channel: " + this.metaChannelName);
-                metaChannel = await guild!.channels.create({
-                    name: this.metaChannelName,
-                    type: ChannelType.GuildText,
-                }) as TextChannel;
-            }
-            if (!filesChannel) {
-                Log.info("Creating channel: " + this.filesChannelId);
-                filesChannel = await guild!.channels.create({
-                    name: this.filesChannelId,
-                    type: ChannelType.GuildText,
-                }) as TextChannel;
-            }
-        }
-
-        this.metaChannel = metaChannel as TextChannel;
-        this.filesChannel = filesChannel as TextChannel;
-
-        if (!this.metaChannel) {
-            printAndExit("Metadata channel not found: " + this.metaChannelName);
-        }
-        if (!this.filesChannel && createMissingChannels) {
-            printAndExit("Files channel not found: " + this.filesChannelId);
-        }
-        if (!this.filesChannel) {
-            Log.warn("Files channel not found, there is nothing to clean: " + this.filesChannelId);
-        }
-
-        if (createMissingChannels) {
-            this.tickInterval = setInterval(() => {
-                this.tick();
-            }, this.tickIntervalTime);
-        }
-        Log.info("Preload took " + (Date.now() - startedAt) + " ms");
-    }
-
-    
-
-    async getAllMessages(channelId: string): Promise<Message[]> {
-        return fetchAllChannelMessages(this.discordClient, channelId);
-    }
-
-    /**
      * Saves the current filesystem image through the metadata store (serialized, so overlapping
-     * saves can never land out of order) to the metadata message in Discord.
+     * saves can never land out of order).
      */
     public saveFiles(saveToDriveOnly: boolean = false, driveSaveForce: boolean = false): Promise<void> {
         Log.info("Saving files...");
@@ -565,7 +347,7 @@ export default class DICloudApp {
 
     /**
      * The metadata store's persist implementation: optional local drive copy, then the configured
-     * index store (Discord metadata message by default).
+     * index store.
      */
     private async persistMetadata(json: DirectoryJSON, options: DiFSMetadataSaveOptions): Promise<void> {
         if (options.driveOnly) {
@@ -608,7 +390,7 @@ export default class DICloudApp {
      * Handler for the tick interval. This will delete messages from the deletion queue.
      * Queue is used to prevent ratelimiting and blocking the bot from doing other things.
      * Deletions are skipped entirely while real work (upload/copy/download) is active: mass cleanup
-     * competes for Discord REST and can starve new chunk uploads (observed as "uploads only start
+     * competes for REST and can starve new chunk uploads (observed as "uploads only start
      * after the deletion queue emptied"). The queue simply resumes on the next idle tick.
      */
     private async tick() {
@@ -620,6 +402,10 @@ export default class DICloudApp {
         if (this.repairService && !this.cleanupMode && !this.indexReadOnly) {
             await this.repairService.processDue().catch((err) => Log.error("NAS repair scan failed", err));
         }
+    }
+
+    public getRuntime(): any {
+        return this.providerRuntime;
     }
 
     public getProvider(): BaseProvider {
@@ -636,10 +422,6 @@ export default class DICloudApp {
 
     public getWebdavServer() {
         return this.webdavServer;
-    }
-
-    public getDiscordClient() {
-        return this.discordClient;
     }
 
     public getStaging(): StagingArea {
@@ -761,15 +543,15 @@ export default class DICloudApp {
                 await this.saveFiles(false, saveToDfive);
             } catch (err) {
                 // The save already wrote its fallback copy to the disk; finish the shutdown anyway.
-                Log.error("Metadata was not saved to Discord during shutdown", err);
+                Log.error("Metadata was not saved during shutdown", err);
             }
         }
-        // A backup of the final filesystem image, whatever the Discord save above did: this is the copy
+        // A backup of the final filesystem image, whatever the save above did: this is the copy
         // that survives on the real filesystem even when the metadata message could not be updated.
         this.backupFilesystemImage("shutdown");
         await this.indexLease?.release().catch(() => undefined);
         this.indexLease = undefined;
-        await this.discordClient.destroy();
+        await this.providerRuntime.destroy();
         if (DICloudApp.instance === this) {
             DICloudApp.instance = undefined;
         }

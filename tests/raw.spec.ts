@@ -1,6 +1,6 @@
 import { assert } from "./assert";
 
-import { boot, bootWithClient, envBoot } from "../bootloader.js";
+import { boot, bootWithProvider, envBoot } from "../bootloader.js";
 import DICloudApp from "../src/DICloudApp.js";
 import { createFakeDiscordClient } from "../src/testing/FakeDiscordClient.js";
 import type { FakeDiscord } from "../src/testing/FakeDiscord.js";
@@ -22,7 +22,7 @@ test("server boot", async () => {
     } else {
         const handle = createFakeDiscordClient();
         discord = handle.discord;
-        app = await bootWithClient(handle.client, { ...DEFAULT_BOOT_PARAMS, startWebdavServer: false, stagingDirectory: tempDir("dicloud-raw-") });
+        app = await bootWithProvider({ ...DEFAULT_BOOT_PARAMS, startWebdavServer: false, stagingDirectory: tempDir("dicloud-raw-") }, handle.client);
     }
 
     if (app.shouldEncryptFiles()) {

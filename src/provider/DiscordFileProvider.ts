@@ -7,10 +7,7 @@ import { truncate } from "../helper/utils.js";
 import { IFile } from "../file/IFile.js";
 import { createMultipartEnvelope } from "./MultipartBody.js";
 import type { ProviderEncryptionConfig } from "./BaseProvider.js";
-import { DiscordTransport, type IDiscordProviderHost } from "./DiscordTransport.js";
-import type { Client, TextChannel } from "discord.js";
 
-export type { IDiscordProviderHost } from "./DiscordTransport.js";
 
 import Log from "../Log.js";
 
@@ -18,6 +15,13 @@ export const MAX_MB_CHUNK_SIZE = 10; // megabytes chunk size. Discord allows 10M
 export const ENCRYPTION_OVERHEAD = 16; // 16 bytes for encryption metadata
 
 export const MAX_CHUNK_SIZE = (MAX_MB_CHUNK_SIZE * 1000 * 1000) - ENCRYPTION_OVERHEAD;
+
+
+export interface IDiscordProviderHost {
+    postFilesChannelMessage(multipartBody: Buffer, boundary: string): Promise<string>;
+    fetchFilesChannelAttachmentUrl(messageId: string): Promise<string>;
+    deleteChannelMessage(messageId: string): Promise<void>;
+}
 
 export default class DiscordFileProvider extends BaseProvider {
     /** Plaintext bytes per provider chunk (and per encryption record). Defaults to the Discord limit; tests use smaller values. */
@@ -27,13 +31,12 @@ export default class DiscordFileProvider extends BaseProvider {
     private readonly transport: IDiscordProviderHost;
 
     constructor(
-        client: Client,
-        getFilesChannel: () => TextChannel,
+        transport: IDiscordProviderHost,
         encryption: ProviderEncryptionConfig,
         chunkSize: number = MAX_CHUNK_SIZE,
     ) {
         super(encryption, "discord");
-        this.transport = new DiscordTransport(client, getFilesChannel);
+        this.transport = transport;
         // Discord deletion cadence: one message deletion per second, paced by this provider
         // itself whenever the core ticks it (see BaseProvider.deletionIntervalMs).
         this.deletionIntervalMs = 1000;

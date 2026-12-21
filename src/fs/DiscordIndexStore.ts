@@ -1,7 +1,7 @@
 import fs from "fs";
 import os from "os";
 import { randomUUID } from "crypto";
-import type { Client, Message, TextChannel } from "discord.js";
+import type { IDiscordClient, IDiscordMessage, IDiscordTextChannel } from "../discord/MinimalDiscordClient.js";
 import objectHash from "object-hash";
 import type { DirectoryJSON } from "memfs/lib/volume.js";
 
@@ -19,9 +19,9 @@ const METADATA_INFO_MESSAGE = "DiscordFS Metadata ✔";
 const LOCAL_BACKUP_PATH = os.tmpdir() + "/discordfs.json";
 
 /** Fetches every message of a channel, newest blocks first (shared with the cleanup scan). */
-export async function fetchAllChannelMessages(client: Client, channelId: string): Promise<Message[]> {
-    const channel = await client.channels.fetch(channelId) as TextChannel;
-    let messages: Message[] = [];
+export async function fetchAllChannelMessages(client: IDiscordClient, channelId: string): Promise<IDiscordMessage[]> {
+    const channel = await client.channels.fetch(channelId) as IDiscordTextChannel;
+    let messages: IDiscordMessage[] = [];
     let last: string | undefined;
 
     while (true) {
@@ -49,11 +49,11 @@ export async function fetchAllChannelMessages(client: Client, channelId: string)
  * fencing — lives here, not in the app.
  */
 export interface DiscordIndexStoreDeps {
-    client: Client;
-    getMetaChannel: () => TextChannel;
+    client: IDiscordClient;
+    getMetaChannel: () => IDiscordTextChannel;
     guildId: string;
     /** Used only in the refusal message when no metadata message exists. */
-    metaChannelName: string;
+    metaName: string;
     settleMs?: number;
     indexLockEnabled?: boolean;
     /** Total plaintext size of the tree, for the persisted message's statistics line. */
@@ -72,7 +72,7 @@ export interface DiscordIndexStoreDeps {
 export default class DiscordIndexStore implements IndexStore {
     public readonly providerId = "discord";
 
-    private metadataMessage?: Message<boolean>;
+    private metadataMessage?: IDiscordMessage;
     private lease?: DiFSIndexLease;
     private readonly indexLock: DiscordDiFSIndexLock;
 
@@ -93,7 +93,7 @@ export default class DiscordIndexStore implements IndexStore {
                 return { content: fresh.content, editedAt: fresh.editedTimestamp ?? null };
             },
             editMetadataContent: async (content) => {
-                this.metadataMessage = await this.metadataMessage!.edit({ content }) as unknown as Message<boolean>;
+                this.metadataMessage = await this.metadataMessage!.edit({ content });
             },
         }, { settleMs: deps.settleMs });
     }
@@ -108,7 +108,7 @@ export default class DiscordIndexStore implements IndexStore {
         if (messages.length === 0) {
             if (!createIfMissing) {
                 throw new Error(
-                    "No metadata message found in the metadata channel (" + this.deps.metaChannelName + "). " +
+                    "No metadata message found in the metadata channel (" + this.deps.metaName + "). " +
                     "Refusing to clean: without the file index every attachment would look orphaned.",
                 );
             }
@@ -121,7 +121,7 @@ export default class DiscordIndexStore implements IndexStore {
             });
             return this.metadataMessage;
         } else if (messages.length === 1) {
-            this.metadataMessage = messages[0] as Message<boolean>;
+            this.metadataMessage = messages[0] as IDiscordMessage;
             return this.metadataMessage;
         }
         throw new Error("Invalid amount of messages in metadata channel, there should only be one message. Maybe wrong channel is provided?");
@@ -164,13 +164,13 @@ export default class DiscordIndexStore implements IndexStore {
     }
 
     public async load(location: unknown): Promise<DirectoryJSON> {
-        const message = location as Message<boolean>;
+        const message = location as IDiscordMessage;
         if (message.attachments.size != 1) {
             throw new Error("Invalid amount of attachments in metadata message");
         }
         const attachment = message.attachments.first()!;
-        if (attachment.name != "discordfs.json") {
-            throw new Error("Invalid attachment name in metadata message, expected discordfs.json, got: " + attachment.name);
+        if ((attachment.name ?? attachment.filename) != "discordfs.json") {
+            throw new Error("Invalid attachment name in metadata message, expected discordfs.json, got: " + (attachment.name ?? attachment.filename));
         }
 
         const file = await axios.get(attachment.url, { responseType: "arraybuffer" });

@@ -220,9 +220,19 @@ async function main(): Promise<void> {
             delete: async () => undefined,
         },
     };
+    const transport = {
+        postFilesChannelMessage: async (multipartBody: Buffer, boundary: string) => {
+            const response = await fakeRest.post("/channels/files-channel/messages", {
+                body: multipartBody,
+                headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+            });
+            return response.id;
+        },
+        fetchFilesChannelAttachmentUrl: async () => "url",
+        deleteChannelMessage: async () => undefined,
+    };
     const provider = new DiscordFileProvider(
-        { rest: fakeRest } as never,
-        () => fakeChannel as never,
+        transport as never,
         { password: "provider-memory-probe", enabled: encrypt },
     );
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "dicloud-provider-memory-"));

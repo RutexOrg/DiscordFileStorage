@@ -1,6 +1,5 @@
 import http from "http";
 import type { AddressInfo } from "net";
-import { ChannelType } from "discord.js";
 
 /**
  * In-memory stand-in for the slice of Discord that DICloud uses: guilds, text channels, messages with file
@@ -53,7 +52,7 @@ export interface FakeChannelRecord {
     id: string;
     guildId: string;
     name: string;
-    type: ChannelType;
+    type: number;
     /** Insertion ordered, as the real API returns the newest message last. */
     messages: Map<string, FakeMessageRecord>;
 }
@@ -280,13 +279,13 @@ export class FakeDiscord {
         return guild;
     }
 
-    public createChannel(guildId: string, options: { name: string; type?: ChannelType; topic?: string }): FakeChannelRecord {
+    public createChannel(guildId: string, options: { name: string; type?: number; topic?: string }): FakeChannelRecord {
         const guild = this.getGuild(guildId);
         const channel: FakeChannelRecord = {
             id: this.nextId(),
             guildId,
             name: options.name,
-            type: options.type ?? ChannelType.GuildText,
+            type: options.type ?? 0,
             messages: new Map(),
         };
         guild.channels.set(channel.id, channel);

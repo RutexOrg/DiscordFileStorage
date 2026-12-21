@@ -11,7 +11,7 @@ import { IChunkInfo, IFile } from "../src/file/IFile.js";
 import StagingArea from "../src/staging/StagingArea.js";
 import { StagingOptions } from "../src/staging/types.js";
 import { createFakeDiscordClient } from "../src/testing/FakeDiscordClient.js";
-import { boot, bootWithClient, IBootParams } from "../bootloader.js";
+import { boot, bootWithProvider, IConfig } from "../bootloader.js";
 import type DICloudApp from "../src/DICloudApp.js";
 import type { FakeDiscord } from "../src/testing/FakeDiscord.js";
 
@@ -439,11 +439,11 @@ export interface TestApp {
     snapshotDirectory: string;
 }
 
-export const DEFAULT_BOOT_PARAMS: Omit<IBootParams, "discordClient" | "stagingDirectory"> = {
+export const DEFAULT_BOOT_PARAMS: Omit<IConfig, "discordClient" | "stagingDirectory"> = {
     token: "fake-token",
     guildId: "000000000000000001",
-    filesChannelName: "files",
-    metaChannelName: "meta",
+    filesName: "files",
+    metaName: "meta",
     webdavPort: 0,
     startWebdavServer: true,
     enableHttps: false,
@@ -459,14 +459,14 @@ export const DEFAULT_BOOT_PARAMS: Omit<IBootParams, "discordClient" | "stagingDi
 
 /** Boots the real server (express + webdav-server + DICloudApp) against a fresh fake Discord. */
 export async function startTestApp(
-    overrides: Partial<IBootParams> = {},
+    overrides: Partial<IConfig> = {},
     discordOptions: Parameters<typeof createFakeDiscordClient>[0] = {},
     stagingOverrides: Partial<StagingOptions> = {},
 ): Promise<TestApp> {
     const handle = createFakeDiscordClient(discordOptions);
     const stagingDirectory = tempDir("dicloud-app-test-");
     const snapshotDirectory = overrides.snapshotDirectory ?? tempDir("dicloud-snapshot-test-");
-    const app = await bootWithClient(handle.client, {
+    const app = await bootWithProvider({
         ...DEFAULT_BOOT_PARAMS,
         ...overrides,
         stagingEnabled: stagingOverrides.enabled ?? overrides.stagingEnabled,
@@ -478,7 +478,7 @@ export async function startTestApp(
         // Short retry delays: the tests should not wait seconds for what production tolerates.
         stagingFlushRetryDelayMs: stagingOverrides.flushRetryDelayMs ?? 20,
         uploadIdleTimeoutMs: stagingOverrides.idleTimeoutMs,
-    });
+    }, handle.client);
     if (!app.getHttpPort()) {
         throw new Error("Test server did not start listening");
     }
@@ -494,7 +494,7 @@ export async function startTestApp(
  */
 export async function withApp<T>(
     fn: (handle: TestApp) => Promise<T>,
-    overrides: Partial<IBootParams> = {},
+    overrides: Partial<IConfig> = {},
     options: {
         discord?: Parameters<typeof createFakeDiscordClient>[0];
         releaseGates?: boolean;

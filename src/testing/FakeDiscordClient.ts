@@ -1,6 +1,6 @@
 import { EventEmitter } from "events";
-import { ChannelType, Collection } from "discord.js";
-import type { Client, FetchMessagesOptions } from "discord.js";
+import type { IDiscordClient } from "../discord/MinimalDiscordClient.js";
+import { Collection } from "@discordjs/collection";
 import {
     FakeAttachmentRecord,
     FakeChannelRecord,
@@ -183,7 +183,7 @@ export class FakeMessageManager {
     }
 
     /** With a message id returns that message, with options returns a collection (newest first). */
-    async fetch(idOrOptions: string | FetchMessagesOptions | { message?: string; force?: boolean }): Promise<FakeMessage | Collection<string, FakeMessage>> {
+    async fetch(idOrOptions: string | any | { message?: string; force?: boolean }): Promise<FakeMessage | Collection<string, FakeMessage>> {
         if (typeof idOrOptions === "string") {
             return new FakeMessage(this.client, this.client.discord.getMessage(this.channelId, idOrOptions));
         }
@@ -193,7 +193,7 @@ export class FakeMessageManager {
             const messageId = (idOrOptions as { message: string }).message;
             return new FakeMessage(this.client, this.client.discord.getMessage(this.channelId, messageId));
         }
-        const manyOptions = idOrOptions as FetchMessagesOptions;
+        const manyOptions = idOrOptions as any;
         const options: FakeFetchMessagesOptions = {
             ...(manyOptions?.limit !== undefined ? { limit: manyOptions.limit } : {}),
             ...(manyOptions?.before ? { before: String(manyOptions.before) } : {}),
@@ -211,7 +211,7 @@ export class FakeMessageManager {
 export class FakeTextChannel {
     public readonly id: string;
     public readonly name: string;
-    public readonly type: ChannelType;
+    public readonly type: number;
     public readonly guildId: string;
     public readonly messages: FakeMessageManager;
     private readonly client: FakeClient;
@@ -248,7 +248,7 @@ export class FakeGuildChannelManager {
         return this.cache;
     }
 
-    async create(options: { name: string; type?: ChannelType; topic?: string }): Promise<FakeTextChannel> {
+    async create(options: { name: string; type?: number; topic?: string }): Promise<FakeTextChannel> {
         const record = this.client.discord.createChannel(this.guildId, options);
         return this.client.channel(record.id);
     }
@@ -370,6 +370,7 @@ export class FakeClient extends EventEmitter {
         this.discord.createGuild(this.guildId, "DICloud Test Guild");
     }
 
+    public token: string | null = null;
     isReady(): boolean {
         return this.readyTimestamp !== undefined;
     }
@@ -411,7 +412,7 @@ export class FakeClient extends EventEmitter {
 
 export interface FakeDiscordHandle {
     /** The stand-in for the discord.js client, to pass as `DICloudAppOptions.discordClient` / `IBootParams.discordClient`. */
-    client: Client;
+    client: IDiscordClient;
     /** The fake client itself, in case a test needs the real object. */
     fake: FakeClient;
     /** The in-memory Discord: channels, messages, fault injection, statistics. */
@@ -421,7 +422,7 @@ export interface FakeDiscordHandle {
 /** Creates a fresh fake Discord with an empty guild. Nothing is contacted. */
 export function createFakeDiscordClient(options: FakeDiscordOptions & { guildId?: string } = {}): FakeDiscordHandle {
     const fake = new FakeClient(options);
-    return { client: fake as unknown as Client, fake, discord: fake.discord };
+    return { client: fake as unknown as IDiscordClient, fake, discord: fake.discord };
 }
 
 export type { FakeGuildRecord };

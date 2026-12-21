@@ -1,10 +1,9 @@
 import fs from "fs";
-import { ChannelType } from "discord.js";
 
 import { assert } from "./assert";
 import { scanOrphanedAttachments } from "../src/cleanup/OrphanedAttachments.js";
 import type DICloudApp from "../src/DICloudApp.js";
-import { bootWithClient } from "../bootloader.js";
+import { bootWithProvider } from "../bootloader.js";
 import { createFakeDiscordClient } from "../src/testing/FakeDiscordClient.js";
 import {
     DEFAULT_BOOT_PARAMS,
@@ -29,12 +28,12 @@ async function seedCleanupDiscord() {
     await discord.start();
 
     const filesChannel = discord.createChannel(DEFAULT_BOOT_PARAMS.guildId, {
-        name: DEFAULT_BOOT_PARAMS.filesChannelName,
-        type: ChannelType.GuildText,
+        name: DEFAULT_BOOT_PARAMS.filesName,
+        type: 0,
     });
     const metaChannel = discord.createChannel(DEFAULT_BOOT_PARAMS.guildId, {
-        name: DEFAULT_BOOT_PARAMS.metaChannelName,
-        type: ChannelType.GuildText,
+        name: DEFAULT_BOOT_PARAMS.metaName,
+        type: 0,
     });
 
     const chunkData = Buffer.from("alive");
@@ -89,7 +88,7 @@ test("clean scan reports attachments whose message no file references", async ()
             return !!file && file.chunks.length > 0;
         }, 5000, "the uploaded chunk to be referenced by the file");
 
-        const filesChannel = t.app.getFilesChannel();
+        const filesChannel = t.app.getRuntime().getFilesChannel();
         const orphan = await t.discord.sendMessage(filesChannel.id, {
             files: [{ attachment: Buffer.from("leftover-chunk"), name: "1-leftover.bin.enc" }],
         });
@@ -118,7 +117,7 @@ test("--clean boots without WebDAV/staging, finds leftovers and leaves the metad
     const stagingDirectory = tempDir("dicloud-clean-boot-");
     let app: DICloudApp | undefined;
     try {
-        app = await bootWithClient(handle.client, cleanBootParams(stagingDirectory));
+        app = await bootWithProvider(cleanBootParams(stagingDirectory), handle.client);
 
         assert.is(app.getHttpPort(), undefined);
         assert.is(app.getWebdavServer(), undefined);
@@ -155,10 +154,10 @@ test("--clean --confirm-clean deletes the orphaned messages from the provider", 
     const stagingDirectory = tempDir("dicloud-clean-remove-");
     let app: DICloudApp | undefined;
     try {
-        app = await bootWithClient(handle.client, {
+        app = await bootWithProvider({
             ...cleanBootParams(stagingDirectory),
             cleanConfirm: true,
-        });
+        }, handle.client);
 
         assert.is(app.getStaging().isAvailable(), false);
         assert.is(discord.stats().deletes, 1);

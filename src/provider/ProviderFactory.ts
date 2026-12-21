@@ -1,4 +1,3 @@
-import type { Client, TextChannel } from "discord.js";
 
 import BaseProvider, { type ProviderEncryptionConfig } from "./BaseProvider.js";
 import CompositeProvider, { type CompositeProviderEntryConfig, type ProviderMode } from "./CompositeProvider.js";
@@ -23,18 +22,17 @@ export interface StorageProviderConfig {
  * The factory — not the app, not the bootloader — knows how built-in providers are assembled.
  */
 export interface StorageProviderDeps {
-    discordClient: Client;
-    getDiscordFilesChannel: () => TextChannel;
+    transport: any;
     encryption: ProviderEncryptionConfig;
-    /** Fallback Discord chunk size for providers without their own override. */
-    discordChunkSize?: number;
+    /** Fallback chunk size for providers without their own override. */
+    chunkSize?: number;
     /** Encryption record size for new files written through a composite provider. */
     encryptionRecordPlainSize?: number;
 }
 
 function createBuiltInProvider(id: string, deps: StorageProviderDeps, chunkSize?: number): BaseProvider {
     if (id === "discord") {
-        return new DiscordFileProvider(deps.discordClient, deps.getDiscordFilesChannel, deps.encryption, chunkSize);
+        return new DiscordFileProvider(deps.transport, deps.encryption, chunkSize);
     }
     throw new Error("Storage provider '" + id + "' is not implemented yet (architecture stub)");
 }
@@ -49,12 +47,12 @@ export function createStorageProvider(
     deps: StorageProviderDeps,
 ): BaseProvider {
     if (!configs?.length) {
-        return createBuiltInProvider("discord", deps, deps.discordChunkSize);
+        return createBuiltInProvider("discord", deps, deps.chunkSize);
     }
     const entries: CompositeProviderEntryConfig[] = configs.map((cfg) => ({
         id: cfg.id,
         mode: cfg.mode,
-        provider: cfg.provider ?? createBuiltInProvider(cfg.id, deps, cfg.chunkSize ?? deps.discordChunkSize),
+        provider: cfg.provider ?? createBuiltInProvider(cfg.id, deps, cfg.chunkSize ?? deps.chunkSize),
         maxPartSize: cfg.maxPartSize,
         uploadConcurrency: cfg.uploadConcurrency,
         failedUploadRetryTimeMs: cfg.failedUploadRetryTimeMs,

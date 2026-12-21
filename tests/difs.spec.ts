@@ -6,7 +6,6 @@ import os from "os";
 import { DiFSIndexLockedError } from "../src/fs/DiFSIndexLock.js";
 import DiscordDiFSIndexLock from "../src/fs/DiscordDiFSIndexLock.js";
 import DiscordIndexStore from "../src/fs/DiscordIndexStore.js";
-import type { Client, TextChannel } from "discord.js";
 import {
     isDiFSMetadataLockLocallyDead,
     parseDiFSMetadataLock,
@@ -364,10 +363,10 @@ test("Discord lock: read mode does not read or edit a foreign lock", async () =>
 test("Discord index store: --allow-read-index takes the normal write lease when the index is free", async () => {
     const fake = fakeMetaChannel("DiscordFS Metadata ✔");
     const store = new DiscordIndexStore({
-        client: {} as Client,
-        getMetaChannel: () => fake.channel as unknown as TextChannel,
+        client: {} as any,
+        getMetaChannel: () => fake.channel as any,
         guildId: "g1",
-        metaChannelName: "meta",
+        metaName: "meta",
         settleMs: 0,
         getTreeSizeBytes: () => 0,
         saveToDriveFallback: () => {},
@@ -392,10 +391,10 @@ test("Discord index store: --allow-read-index starts in forced write mode when a
     }, 50);
     try {
         const store = new DiscordIndexStore({
-            client: {} as Client,
-            getMetaChannel: () => fake.channel as unknown as TextChannel,
+            client: {} as any,
+            getMetaChannel: () => fake.channel as any,
             guildId: "g1",
-            metaChannelName: "meta",
+            metaName: "meta",
             settleMs: 0,
             getTreeSizeBytes: () => 0,
             saveToDriveFallback: () => {},
@@ -555,10 +554,10 @@ test("Discord lock: losing the lock fences via verifyStillOwned and release neve
 });
 
 test("the running app carries its lock token in the metadata message and removes it on shutdown", async () => {
-    let metaChannel: ReturnType<DICloudApp["getMetadataChannel"]> | undefined;
+    let metaChannel: any;
     let duringContent = "";
     await withApp(async (t) => {
-        metaChannel = t.app.getMetadataChannel();
+        metaChannel = t.app.getRuntime().getMetadataChannel();
         const messages = await metaChannel.messages.fetch({ limit: 1 });
         duringContent = [...messages.values()][0].content;
         assert.ok(parseDiFSMetadataLock(duringContent), "lock token present while running: " + duringContent.split("\n")[1]);
