@@ -495,16 +495,16 @@ export async function envBoot() {
     const zipConcurrency = getEnv("ZIP_CONCURRENCY", "Max concurrent streams while building a ZIP", "number", 5) as number;
 
     const snapshotEnabled = getEnv("SNAPSHOT_ENABLED", "Back up the filesystem image on boot and shutdown", "boolean", true) as boolean;
-    const snapshotDirectory = getEnv("SNAPSHOT_DIRECTORY", "Folder for filesystem image backups; empty picks a persistent folder automatically", "string", undefined) as string;
+    const snapshotDirectory = getEnv("SNAPSHOT_DIRECTORY", "Folder for filesystem image backups; empty picks a persistent folder automatically", "string", "") as string;
     const snapshotKeep = getEnv("SNAPSHOT_KEEP", "How many filesystem image backups to keep", "number", 25) as number;
 
     const webdavPath = getEnv("WEBDAV_PATH", "WebDAV mount path (without leading slash)", "string", "dav") as string;
     const httpPathSetting = getEnv("HTTP_PATH", "Plain-HTTP (rclone) mount path (without leading slash), none disables the dedicated mount", "string", "http") as string;
     const httpPath = httpPathSetting.toLowerCase() === "none" ? "" : httpPathSetting;
 
-    const tlsKey = getEnv("TLS_KEY", "TLS private key (PEM content or path to file)", "string", undefined) as string;
-    const tlsCert = getEnv("TLS_CERT", "TLS certificate (PEM content or path to file)", "string", undefined) as string;
-    const tlsChain = getEnv("TLS_CHAIN", "TLS CA chain (PEM content or path to file, optional)", "string", undefined) as string;
+    const tlsKey = getEnv("TLS_KEY", "TLS private key (PEM content or path to file)", "string", "") as string;
+    const tlsCert = getEnv("TLS_CERT", "TLS certificate (PEM content or path to file)", "string", "") as string;
+    const tlsChain = getEnv("TLS_CHAIN", "TLS CA chain (PEM content or path to file, optional)", "string", "") as string;
 
     // Provider composition is code-level for now (boot params / DICloudApp options), deliberately
     // not env-driven: the env boot always runs the historical single Discord provider + Discord index.
