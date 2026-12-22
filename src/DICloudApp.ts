@@ -540,7 +540,16 @@ export default class DICloudApp {
             );
         } else {
             try {
-                await this.saveFiles(false, saveToDfive);
+                if (this.metadataStore.hasPendingSave()) {
+                    await this.saveFiles(false, saveToDfive);
+                } else {
+                    Log.info("No pending metadata changes; skipping provider save during shutdown");
+                    // Keep the optional local drive copy fresh even when the provider already has
+                    // the latest index; this never touches the provider.
+                    if (this.saveToDisk || saveToDfive) {
+                        await this.saveFiles(true, true);
+                    }
+                }
             } catch (err) {
                 // The save already wrote its fallback copy to the disk; finish the shutdown anyway.
                 Log.error("Metadata was not saved during shutdown", err);

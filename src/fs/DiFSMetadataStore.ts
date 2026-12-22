@@ -44,6 +44,8 @@ export default class DiFSMetadataStore {
     private readonly retryDelayMs: number;
     /** Monotonic counter of dirty markings; a save only clears the dirty state if it covered the latest one. */
     private generation = 0;
+    /** Highest generation successfully written to the backing store (not merely to the local drive). */
+    private savedGeneration = 0;
     private dirtySince?: number;
     private retryAttempt = 0;
     private autoSaveStopped = false;
@@ -96,16 +98,29 @@ export default class DiFSMetadataStore {
      * retried with exponential backoff until it succeeds (or the index becomes read-only).
      */
     public markDirty(): void {
-        if (this.host.isReadOnly() || this.autoSaveStopped) {
+        if (this.host.isReadOnly()) {
             return;
         }
         this.generation++;
         if (this.dirtySince === undefined) {
             this.dirtySince = Date.now();
         }
+        if (this.autoSaveStopped) {
+            // Shutdown has stopped automatic saves, but the change still has to be visible to
+            // the shutdown's own save decision (e.g. an upload committing during staging stop).
+            return;
+        }
         const elapsed = Date.now() - this.dirtySince;
         const delay = Math.max(0, Math.min(this.host.debounceMs, this.maxWaitMs - elapsed));
         this.scheduleTimer(delay);
+    }
+
+    /**
+     * True while changes have not reached the backing store yet (timer pending, retry queued,
+     * save in flight, or a mutation that arrived after the last successful snapshot).
+     */
+    public hasPendingSave(): boolean {
+        return this.generation > this.savedGeneration;
     }
 
     public clearPendingSave(): void {
@@ -181,7 +196,21 @@ export default class DiFSMetadataStore {
             if (this.host.isReadOnly()) {
                 return;
             }
+            const snapshotGeneration = this.generation;
             await this.host.persist(this.toJSON(), options);
+            if (options.driveOnly) {
+                // A drive-only copy is a local fallback, not a provider save.
+                return;
+            }
+            if (snapshotGeneration > this.savedGeneration) {
+                this.savedGeneration = snapshotGeneration;
+            }
+            if (this.generation === this.savedGeneration) {
+                // This save covered the latest change: a debounce/retry timer it superseded has
+                // nothing left to write.
+                this.clearTimer();
+                this.resetDirty();
+            }
         };
         const result = this.saveChain.then(run, run);
         this.saveChain = result.catch(() => undefined);
