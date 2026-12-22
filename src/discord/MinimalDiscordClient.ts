@@ -129,7 +129,23 @@ export class MinimalDiscordClient implements IDiscordClient {
       attachments: { size: wrapped.length, first: () => wrapped[0] },
       editedTimestamp: raw.edited_timestamp ? Date.parse(raw.edited_timestamp) : null,
       edit: async (options) => {
-        const updated = await this.request("PATCH", `/channels/${raw.channel_id}/messages/${raw.id}`, { body: options });
+        let body: unknown = options;
+        const files: Array<{ attachment: Buffer | Uint8Array; name: string }> = Array.isArray(options?.files) ? options.files : [];
+        if (files.length > 0) {
+          // Editing a message with files is a multipart request (same wire shape as sending):
+          // endpoint reject or ignore a JSON body with a `files` field, so the new index
+          // attachment would never reach Discord.
+          const form = new FormData();
+          const payload: Record<string, unknown> = {};
+          if (options.content !== undefined) payload.content = options.content;
+          // Discord replaces the message's attachments with the ones listed here; new files use
+          // their index in the multipart files array as the attachment id.
+          payload.attachments = files.map((file, index) => ({ id: index, filename: file.name }));
+          form.append("payload_json", JSON.stringify(payload));
+          files.forEach((file, index) => form.append(`files[${index}]`, new Blob([Uint8Array.from(file.attachment)]), file.name));
+          body = form;
+        }
+        const updated = await this.request("PATCH", `/channels/${raw.channel_id}/messages/${raw.id}`, { body });
         return this.wrapMessage(updated);
       },
     };

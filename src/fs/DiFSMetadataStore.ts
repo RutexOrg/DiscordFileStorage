@@ -24,16 +24,34 @@ export interface DiFSMetadataHost {
     persist(json: DirectoryJSON, options: DiFSMetadataSaveOptions): Promise<void>;
     /** Debounce window for markDirty saves, in milliseconds. */
     debounceMs: number;
+    /** Maximum time a dirty tree may go unsaved while mutations keep arriving. Default 10 minutes. */
+    maxWaitMs?: number;
+    /** First retry delay after a failed save, in milliseconds. Default 1s. */
+    retryDelayMs?: number;
     /** True in read-only index mode: dirty marking is a no-op and saves are refused. */
     isReadOnly(): boolean;
 }
+
+const DEFAULT_MAX_WAIT_MS = 10 * 60_000;
+const DEFAULT_RETRY_DELAY_MS = 1_000;
+const MAX_RETRY_DELAY_MS = 30_000;
 
 export default class DiFSMetadataStore {
     private volume: VolumeEx | undefined;
     private saveChain: Promise<void> = Promise.resolve();
     private debounceTimer?: NodeJS.Timeout;
+    private readonly maxWaitMs: number;
+    private readonly retryDelayMs: number;
+    /** Monotonic counter of dirty markings; a save only clears the dirty state if it covered the latest one. */
+    private generation = 0;
+    private dirtySince?: number;
+    private retryAttempt = 0;
+    private autoSaveStopped = false;
 
-    constructor(private readonly host: DiFSMetadataHost) {}
+    constructor(private readonly host: DiFSMetadataHost) {
+        this.maxWaitMs = host.maxWaitMs ?? Math.max(host.debounceMs, DEFAULT_MAX_WAIT_MS);
+        this.retryDelayMs = Math.max(1, host.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+    }
 
     /** Installs the loaded tree. Called once during boot (and by tests building trees directly). */
     public setVolume(volume: VolumeEx): void {
@@ -73,27 +91,83 @@ export default class DiFSMetadataStore {
 
     /**
      * Marks the tree dirty and schedules a debounced save, coalescing bursts of mutations into
-     * one write. A failed save is logged and retried with the next dirty marking — never an
-     * unhandled rejection.
+     * one write. The timer is also bounded by `maxWaitMs` since the first unsaved change, so
+     * continuous activity cannot starve persistence until shutdown. A failed save is logged and
+     * retried with exponential backoff until it succeeds (or the index becomes read-only).
      */
     public markDirty(): void {
-        if (this.host.isReadOnly()) {
+        if (this.host.isReadOnly() || this.autoSaveStopped) {
             return;
         }
-        if (this.debounceTimer) {
-            clearTimeout(this.debounceTimer);
-            this.debounceTimer = undefined;
+        this.generation++;
+        if (this.dirtySince === undefined) {
+            this.dirtySince = Date.now();
         }
-        this.debounceTimer = setTimeout(() => {
-            this.debounceTimer = undefined;
-            this.saveNow().catch((err) => Log.error("Saving the metadata failed; will retry with the next change", err));
-        }, this.host.debounceMs);
+        const elapsed = Date.now() - this.dirtySince;
+        const delay = Math.max(0, Math.min(this.host.debounceMs, this.maxWaitMs - elapsed));
+        this.scheduleTimer(delay);
     }
 
     public clearPendingSave(): void {
+        // Shutdown calls clearPendingSave() before its own final saveNow(). Stop automatic
+        // scheduling as well, so an in-flight auto-save that fails afterwards cannot queue a
+        // retry after shutdown has already saved and released the lease.
+        this.autoSaveStopped = true;
+        this.clearTimer();
+    }
+
+    private clearTimer(): void {
         if (this.debounceTimer) {
             clearTimeout(this.debounceTimer);
             this.debounceTimer = undefined;
+        }
+    }
+
+    private scheduleTimer(delayMs: number): void {
+        this.clearTimer();
+        this.debounceTimer = setTimeout(() => {
+            this.debounceTimer = undefined;
+            void this.flushDirty();
+        }, Math.max(0, delayMs));
+    }
+
+    private resetDirty(): void {
+        this.dirtySince = undefined;
+        this.retryAttempt = 0;
+    }
+
+    private async flushDirty(): Promise<void> {
+        if (this.autoSaveStopped) {
+            return;
+        }
+        if (this.host.isReadOnly()) {
+            this.resetDirty();
+            return;
+        }
+        const generation = this.generation;
+        try {
+            Log.info("[DiFSMetadataStore] Auto-saving metadata (" + this.fileCount() + " files)");
+            await this.saveNow();
+            if (this.generation === generation) {
+                this.resetDirty();
+            } else {
+                // A newer mutation arrived while this save ran; its own timer is already queued.
+                this.retryAttempt = 0;
+            }
+        } catch (err) {
+            if (this.autoSaveStopped) {
+                Log.error("Saving the metadata failed during shutdown before the final save", err);
+                return;
+            }
+            if (this.host.isReadOnly()) {
+                this.resetDirty();
+                Log.error("Saving the metadata failed after the index became read-only", err);
+                return;
+            }
+            const delay = Math.min(this.retryDelayMs * 2 ** this.retryAttempt, MAX_RETRY_DELAY_MS);
+            this.retryAttempt++;
+            Log.error("Saving the metadata failed; retrying in " + delay + "ms", err);
+            this.scheduleTimer(delay);
         }
     }
 
