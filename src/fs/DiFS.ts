@@ -135,7 +135,7 @@ export default class DiFS {
             throw new DiFSError("read-only", "Index is read-only");
         }
         if (this.host.isIndexReadOnly()) {
-            throw new DiFSError("read-only", "Index is read-only (--allow-read-index)");
+            throw new DiFSError("read-only", "Index is read-only");
         }
     }
 

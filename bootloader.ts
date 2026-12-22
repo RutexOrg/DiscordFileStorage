@@ -80,15 +80,12 @@ export interface IConfig {
     /** With `clean`, actually delete the orphaned attachments instead of only printing them (`--confirm-clean`). */
     cleanConfirm?: boolean;
     /**
-     * Start even if another process holds the filesystem index lock (`--allow-read-index`).
-     * The server and all file operations run normally; this process just does not own the
-     * di-lock line in that case (the flag explicitly accepts the concurrent-writer risk).
+     * Index locking is opt-in (`--index-lock` / INDEX_LOCK). Off by default: no lock claim,
+     * heartbeat or release edits are made against the index.
      */
-    allowReadIndex?: boolean;
+    indexLockEnabled?: boolean;
     /** Settle pause between claiming the Discord index lock and verifying it stuck, in ms. Tests pass 0. */
     indexLockSettleMs?: number;
-    /** Set false to skip the index lease entirely. */
-    indexLockEnabled?: boolean;
 
     /**
      * Storage providers for this instance. Absent = the historical single Discord provider. All
@@ -284,7 +281,6 @@ export async function bootWithProvider(data: IConfig, provider?: any): Promise<D
             keep: params.snapshotKeep,
         },
         chunkSize: params.chunkSize,
-        allowReadIndex: params.allowReadIndex,
         indexLockSettleMs: params.indexLockSettleMs,
         indexLockEnabled: params.indexLockEnabled,
         storageProviders: params.storageProviders,
@@ -304,10 +300,7 @@ export async function bootWithProvider(data: IConfig, provider?: any): Promise<D
         Log.info("Clean mode: WebDAV, the web panel and uploads will not start.");
         try {
             await app.initCleanup();
-            const remove = params.cleanConfirm && !params.allowReadIndex;
-            if (params.cleanConfirm && params.allowReadIndex) {
-                Log.warn("--confirm-clean is ignored with --allow-read-index: the clean scan is report-only, nothing will be deleted.");
-            }
+            const remove = !!params.cleanConfirm;
             await reportOrphanedAttachments(app, { remove });
         } catch (err) {
             // A failed clean boot must still release the gateway, otherwise the CLI would never exit.
@@ -326,10 +319,6 @@ export async function bootWithProvider(data: IConfig, provider?: any): Promise<D
         // logged in doing nothing, and no other app could ever boot in this process again.
         await app.abortFailedBoot().catch(() => undefined);
         throw err;
-    }
-
-    if (params.allowReadIndex) {
-        Log.info("--allow-read-index: forced start enabled; if another process holds the index lock, the server still starts and writes are allowed.");
     }
 
     if (params.startWebdavServer) {
@@ -465,13 +454,10 @@ export async function envBoot() {
     const stagingUseRamFs = process.argv.includes("--use-ram-fs");
     const clean = process.argv.includes("--clean");
     const confirmClean = process.argv.includes("--confirm-clean");
-    const allowReadIndex = process.argv.includes("--allow-read-index")
-        || (getEnv("ALLOW_READ_INDEX", "Load the filesystem index read-only instead of taking the writer lease", "boolean", false) as boolean);
+    const indexLockEnabled = process.argv.includes("--index-lock")
+        || (getEnv("INDEX_LOCK", "Take the single-writer filesystem index lease in the metadata message", "boolean", false) as boolean);
     if (confirmClean && !clean) {
         Log.warn("--confirm-clean only has an effect together with --clean; nothing will be deleted.");
-    }
-    if (allowReadIndex && clean) {
-        Log.info("--clean with --allow-read-index: the scan will be report-only.");
     }
     const token = getEnv("TOKEN", "Please set the TOKEN to your bot token");
     const guildId = getEnv("GUILD_ID", "Please set the GUILD_ID to your guild id");
@@ -487,7 +473,7 @@ export async function envBoot() {
     const encryptPassword = getEnv("ENCRYPT_PASS", "Encryption password; if set, files are stored encrypted", "string", "") as string;
 
     const saveTimeout = getEnv("SAVE_TIMEOUT", "Please set the SAVE_TIMEOUT to your save timeout in ms", "number", 2000) as number;
-    const indexLockSettleMs = getEnv("INDEX_LOCK_SETTLE_MS", "Pause in ms between claiming the Discord index lock and verifying it stuck; lower boots faster but weakens simultaneous-claim detection", "number", 1500) as number;
+    const indexLockSettleMs = getEnv("INDEX_LOCK_SETTLE_MS", "Pause in ms between claiming the Discord index lock and verifying it stuck (only used with --index-lock/INDEX_LOCK); lower boots faster but weakens simultaneous-claim detection", "number", 1500) as number;
     const saveToDisk = getEnv("SAVE_TO_DISK", "Please set the SAVE_TO_DISK to true or false to enable saving to disk", "boolean", false) as boolean;
 
     const stagingEnabled = getEnv("STAGING_ENABLED", "Enable the local upload staging area", "boolean", true) as boolean;
@@ -520,6 +506,7 @@ export async function envBoot() {
         saveTimeout,
         saveToDisk,
         indexLockSettleMs,
+        indexLockEnabled,
         stagingDirectory,
         stagingEnabled,
         stagingUseRamFs,
@@ -535,16 +522,11 @@ export async function envBoot() {
         startWebdavServer: !clean,
         clean,
         cleanConfirm: clean && confirmClean,
-        allowReadIndex,
     });
 
     if (clean) {
         await app.shutdown();
         process.exit(0);
-    }
-
-    if (allowReadIndex) {
-        Log.info("--allow-read-index: starting normally; a held index lock does not block startup.");
     }
 
     installShutdownSignalHandlers(app);

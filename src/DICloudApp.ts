@@ -72,10 +72,9 @@ export default class DICloudApp {
     private indexLocation: unknown;
     private readonly repairService?: RepairService;
     private lastBootAudit?: IBootAuditResult;
-    private readonly allowReadIndexRequested: boolean;
     private readonly indexLockEnabled: boolean;
     private indexLease?: DiFSIndexLease;
-    /** True under a read lease (`--allow-read-index`): mutations and saves are refused. */
+    /** True once the index lock was lost (fencing): mutations and saves are refused. */
     private indexReadOnly = false;
 
     /** How long `shutdown()` waits for uploads whose client is done but whose provider flush is still running. */
@@ -118,8 +117,7 @@ export default class DICloudApp {
             debounceMs: options.saveTimeout ?? 30,
             isReadOnly: () => this.indexReadOnly || this.cleanupMode,
         });
-        this.allowReadIndexRequested = options.allowReadIndex ?? false;
-        this.indexLockEnabled = options.indexLockEnabled ?? true;
+        this.indexLockEnabled = options.indexLockEnabled ?? false;
         this.indexStore = this.providerRuntime.createIndexStore({
             indexProvider: options.indexProvider ?? "discord",
             indexLocalPath: options.indexLocalPath,
@@ -173,10 +171,6 @@ export default class DICloudApp {
         Log.info("Initializing DICloud...");
         await this.waitForReady();
         Log.info("Client authenticated...")
-        const forcedStart = this.allowReadIndexRequested;
-        if (forcedStart) {
-            Log.info("--allow-read-index: if another process holds the index lock, the server starts anyway in forced write mode.");
-        }
         await this.providerRuntime.preload(true);
         this.tickInterval = setInterval(() => { this.tick(); }, this.tickIntervalTime);
         await this.snapshotsReady;
@@ -187,17 +181,9 @@ export default class DICloudApp {
         // settle pause included); a refused boot wastes one read-only download and nothing else.
         // The claim edits only the message content, never the attachment being downloaded here.
         const startedLoad = this.indexStore.load(this.indexLocation);
-        startedLoad.catch(() => undefined); // awaited below; this only prevents an unhandled rejection if the lease fails first
-        this.installIndexLease(await this.indexStore.acquireLease(this.indexLocation, { allowReadIndex: forcedStart }));
-        if (this.indexReadOnly) {
-            // Read-only index (`--allow-read-index`): load only. No staging area (it would clear
-            // the writer process's folder), no deletion ticker, no snapshot rotation races with
-            // the writer, and saves are refused by the metadata store. Servers still start and
-            // serve reads; writes are refused by DiFS with a read-only error.
-            await this.loadIndexFromStore(startedLoad);
-            this.auditIndexAfterLoad();
-            Log.info("DICloud initialized read-only, files loaded: ", Object.keys(this.fs.toJSON()).length);
-            return;
+        startedLoad.catch(() => undefined); // awaited below; prevents an unhandled rejection if the lease fails
+        if (this.indexLockEnabled) {
+            this.installIndexLease(await this.indexStore.acquireLease(this.indexLocation));
         }
         await this.loadIndexFromStore(startedLoad);
         this.auditIndexAfterLoad();
@@ -210,7 +196,7 @@ export default class DICloudApp {
 
     /**
      * Installs a lease from whichever index store: fencing on loss (DiFS guardWrite + the metadata
-     * store both consult `indexReadOnly`) and the read-only flag for `--allow-read-index`.
+     * store both consult `indexReadOnly`).
      */
     private installIndexLease(lease: DiFSIndexLease): void {
         this.indexLease = lease;
@@ -220,10 +206,6 @@ export default class DICloudApp {
             }
             this.indexReadOnly = true;
         };
-        this.indexReadOnly = lease.mode === "read";
-        if (this.indexReadOnly) {
-            Log.info("Index lease is read-only (--allow-read-index): this process will not write the index.");
-        }
     }
 
     /** Loads the index through the configured store and installs it in the metadata store. */
@@ -237,9 +219,8 @@ export default class DICloudApp {
     }
 
     /**
-     * Boot audit (every mode, including read-only inspection): a file whose chunk no enabled
-     * provider holds completely refuses the boot with the damaged list; readable files with
-     * partial/missing copies are warned about.
+     * Boot audit (every mode): a file whose chunk no enabled provider holds completely refuses
+     * the boot with the damaged list; readable files with partial/missing copies are warned about.
      */
     private auditIndexAfterLoad(): void {
         let entries: Array<{ path: string; file: IFile }>;
@@ -300,7 +281,7 @@ export default class DICloudApp {
         };
     }
 
-    /** True in read-only index mode: DiFS refuses every mutation and saves are skipped. */
+    /** True after the index lock was lost: DiFS refuses every mutation and saves are skipped. */
     public isIndexReadOnly(): boolean {
         return this.indexReadOnly;
     }
@@ -318,15 +299,14 @@ export default class DICloudApp {
         await this.providerRuntime.preload(false);
         await this.snapshotsReady;
         // Cleanup must not run against an index another process is writing (its in-flight
-        // chunks would look orphaned) — unless it was asked for read-only inspection.
+        // chunks would look orphaned) when index locking is enabled.
         this.indexLocation = await this.indexStore.locateOrCreate({ createIfMissing: false });
-        if (this.allowReadIndexRequested) {
-            Log.info("--allow-read-index with --clean: report-only scan; nothing will be deleted.");
-        }
         // As in init(): the index download overlaps the lease claim instead of following it.
         const startedLoad = this.indexStore.load(this.indexLocation);
-        startedLoad.catch(() => undefined); // awaited below; prevents an unhandled rejection if the lease fails first
-        this.installIndexLease(await this.indexStore.acquireLease(this.indexLocation, { allowReadIndex: this.allowReadIndexRequested }));
+        startedLoad.catch(() => undefined); // awaited below; prevents an unhandled rejection if the lease fails
+        if (this.indexLockEnabled) {
+            this.installIndexLease(await this.indexStore.acquireLease(this.indexLocation));
+        }
         await this.loadIndexFromStore(startedLoad);
         this.auditIndexAfterLoad();
         if (!this.indexReadOnly) {
@@ -456,7 +436,7 @@ export default class DICloudApp {
     /** Best-effort backup of the current filesystem image; never throws and never blocks boot/shutdown. */
     private backupFilesystemImage(label: "boot" | "shutdown"): void {
         if (!this.fs || this.indexReadOnly || this.bootFailed) {
-            // A read-only inspector must not rotate the writer process's snapshot folder.
+            // A fenced process must not rotate the new writer's snapshot folder.
             return;
         }
         try {

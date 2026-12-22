@@ -11,7 +11,7 @@ export interface DiFSOperationContext {
     origin: DiFSOrigin;
     /** Authenticated principal name, when the transport authenticated one. */
     user?: string;
-    /** False in read-only index mode (`--allow-read-index`): every mutation is refused. */
+    /** False after the index lock was lost: every mutation is refused. */
     canWrite: boolean;
     /** WebDAV lock tokens submitted with the request (deadline 1: carried, enforcement stays in the WebDAV adapter). */
     lockTokens?: ReadonlySet<string>;

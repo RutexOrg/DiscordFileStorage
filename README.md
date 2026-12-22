@@ -60,7 +60,7 @@ Copy the link and visit it. Follow the instructions to invite the bot to your se
 4. Create a file named ``.env`` in the root of the project. There example file ``env.example``, so you can just copy it and rename to ```.env```. You should fill the file with your data (token, server id). Other settings are optional and documented in the file. \
 __If you dont have opportunity to use .env file, you can set environment variables instead, they should have the same names as in `.env.example` file.__
 
-5. To run the bot, run ``bun run boot`` (or ``bun run start``). Bun runs the TypeScript sources directly, so no build step is required. Add ``--use-ram-fs`` to ignore the disk-vs-RAM staging preference and stage on whichever candidate has the most free space.
+5. To run the bot, run ``bun run boot`` (or ``bun run start``). Bun runs the TypeScript sources directly, so no build step is required. Add ``--use-ram-fs`` to ignore the disk-vs-RAM staging preference and stage on whichever candidate has the most free space. Index locking is off by default; add ``--index-lock`` (or set ``INDEX_LOCK=true``) to take the single-writer lease in the metadata message.
 
 Other useful commands (all run with Bun):
 - ``bun start`` – start the bot from ``bootloader.ts``.

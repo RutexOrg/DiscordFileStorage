@@ -136,11 +136,11 @@ test("--clean boots without WebDAV/staging, finds leftovers and leaves the metad
         fs.rmSync(stagingDirectory, { recursive: true, force: true });
     }
 
-    // The index lock claim+release are the only edits: content ends up byte-identical (token line
-    // gone) and the discordfs.json attachment is never rewritten by a clean boot.
-    assert.is(discord.stats().edits, editsBefore + 2, "only the lock claim and its cleanup edited the message");
+    // Index locking is off by default: neither the clean boot nor its shutdown edits the metadata
+    // message at all, and the discordfs.json attachment is never rewritten by a clean boot.
+    assert.is(discord.stats().edits, editsBefore, "clean mode did not edit the metadata message");
     const metadataAfter = discord.getMessages(metaChannel.id)[0];
-    assert.is(metadataAfter.content, "DiscordFS Metadata ✔", "no lock token is left behind in the content");
+    assert.is(metadataAfter.content, "DiscordFS Metadata ✔", "content is unchanged");
     assert.ok(metadataAfter.attachments[0].data.equals(metadataAttachment), "the index attachment is untouched");
     assert.is(discord.stats().deletes, 0, "clean mode is a dry run");
     assert.ok(discord.getMessage(filesChannel.id, orphan.id));
@@ -171,9 +171,9 @@ test("--clean --confirm-clean deletes the orphaned messages from the provider", 
         fs.rmSync(stagingDirectory, { recursive: true, force: true });
     }
 
-    assert.is(discord.stats().edits, editsBefore + 2, "only the lock claim and its cleanup edited the message");
+    assert.is(discord.stats().edits, editsBefore, "clean mode did not edit the metadata message");
     const metadataAfter = discord.getMessages(metaChannel.id)[0];
-    assert.is(metadataAfter.content, "DiscordFS Metadata ✔", "no lock token is left behind in the content");
+    assert.is(metadataAfter.content, "DiscordFS Metadata ✔", "content is unchanged");
     assert.ok(metadataAfter.attachments[0].data.equals(metadataAttachment), "the index attachment is untouched");
     assert.is(discord.stats().deletes, 1);
 });

@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
 import os from "os";
-import { DiFSIndexLockedError, type DiFSIndexLease, type DiFSIndexLock, type DiFSIndexLockInfo, type DiFSIndexLockOptions } from "./DiFSIndexLock.js";
+import { DiFSIndexLockedError, type DiFSIndexLease, type DiFSIndexLock, type DiFSIndexLockInfo } from "./DiFSIndexLock.js";
 import {
     diFSMetadataLockStampMs,
     isDiFSMetadataLockFresh,
@@ -43,7 +43,7 @@ function lockedError(record: DiFSMetadataLockRecord, info: DiFSIndexLockInfo): D
     return new DiFSIndexLockedError(
         "Filesystem index for guild " + info.guildId + " is owned by another process " +
         "(lock heartbeat " + record.heartbeatAt + "). " +
-        "Refusing to load it in a second writer; use --allow-read-index for a read-only inspection.",
+        "Refusing to load it in a second writer.",
     );
 }
 
@@ -85,16 +85,7 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
         this.pollMs = Math.min(1000, Math.max(5, Math.floor(this.staleMs / 15)));
     }
 
-    public async acquire(info: DiFSIndexLockInfo, options: DiFSIndexLockOptions): Promise<DiFSIndexLease> {
-        if (options.allowReadIndex) {
-            // Read leases own nothing and edit nothing: unlimited inspectors may watch a writer.
-            return {
-                mode: "read",
-                ownerId: "read-" + process.pid + "-" + randomUUID(),
-                release: async () => undefined,
-            };
-        }
-
+    public async acquire(info: DiFSIndexLockInfo): Promise<DiFSIndexLease> {
         const token = randomUUID();
         let lastObserved = "no lock line";
         for (let attempt = 0; attempt < this.claimAttempts; attempt++) {
@@ -304,7 +295,6 @@ export default class DiscordDiFSIndexLock implements DiFSIndexLock {
         };
 
         const lease: DiFSIndexLease = {
-            mode: "write",
             ownerId: state.record.token,
             isLost: () => state.lost,
             verifyStillOwned,

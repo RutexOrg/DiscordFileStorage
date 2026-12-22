@@ -302,15 +302,19 @@ test("chunk locators: all three stored forms (prefixed, legacy providerId field,
 test("LocalFileIndexStore round-trips and StubIndexStore refuses loudly", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dicloud-indexstore-"));
     try {
-        const store = new LocalFileIndexStore(path.join(dir, "index.json"));
+        const store = new LocalFileIndexStore(path.join(dir, "index.json"), true);
         const location = await store.locateOrCreate();
-        const lease = await store.acquireLease(location, { allowReadIndex: false });
-        assert.is(lease.mode, "write");
+        const lease = await store.acquireLease(location);
         assert.ok(await lease.verifyStillOwned?.());
         await store.persist(location, { "/a.txt": "{}" } as never, {});
         assert.equal(await store.load(location), { "/a.txt": "{}" });
         await lease.release();
         assert.is(await lease.verifyStillOwned?.(), false);
+
+        const unlocked = new LocalFileIndexStore(path.join(dir, "index.json"));
+        const noOpLease = await unlocked.acquireLease(location);
+        assert.is(noOpLease.verifyStillOwned, undefined, "local locking is off by default");
+        await noOpLease.release();
 
         const stub = new StubIndexStore("telegram");
         let refused: unknown;

@@ -1,6 +1,5 @@
 import fs from "fs";
 import os from "os";
-import { randomUUID } from "crypto";
 import type { IDiscordClient, IDiscordMessage, IDiscordTextChannel } from "../discord/MinimalDiscordClient.js";
 import objectHash from "object-hash";
 import type { DirectoryJSON } from "memfs/lib/volume.js";
@@ -55,6 +54,7 @@ export interface DiscordIndexStoreDeps {
     /** Used only in the refusal message when no metadata message exists. */
     metaName: string;
     settleMs?: number;
+    /** Enable the single-writer index lease (--index-lock). Off by default. */
     indexLockEnabled?: boolean;
     /** Total plaintext size of the tree, for the persisted message's statistics line. */
     getTreeSizeBytes: () => number;
@@ -65,9 +65,10 @@ export interface DiscordIndexStoreDeps {
 }
 
 /**
- * The index backend that has always existed: `discordfs.json` in the metadata message, with the
- * single-writer lease claimed inside that message's content (`DiscordDiFSIndexLock`). This store
- * owns the located message and the lease; the app only orchestrates boot order around it.
+ * The index backend that has always existed: `discordfs.json` in the metadata message, with an
+ * optional single-writer lease claimed inside that message's content (`DiscordDiFSIndexLock`)
+ * when index locking is enabled. This store owns the located message and the lease; the app only
+ * orchestrates boot order around it.
  */
 export default class DiscordIndexStore implements IndexStore {
     public readonly providerId = "discord";
@@ -127,39 +128,18 @@ export default class DiscordIndexStore implements IndexStore {
         throw new Error("Invalid amount of messages in metadata channel, there should only be one message. Maybe wrong channel is provided?");
     }
 
-    public async acquireLease(_location: unknown, options: { allowReadIndex: boolean }): Promise<DiFSIndexLease> {
-        if (this.deps.indexLockEnabled === false) {
+    public async acquireLease(_location: unknown): Promise<DiFSIndexLease> {
+        if (this.deps.indexLockEnabled !== true) {
+            // Locking is off by default: no lock line reads/edits, no heartbeat, no release edit.
             this.lease = {
-                mode: "write",
                 ownerId: "index-lock-disabled",
                 release: async () => undefined,
             };
             return this.lease;
         }
-        try {
-            this.lease = await this.indexLock.acquire(
-                { guildId: this.deps.guildId, metaChannelId: this.deps.getMetaChannel().id },
-                { allowReadIndex: false },
-            );
-        } catch (err) {
-            if (!options.allowReadIndex || !(err instanceof DiFSIndexLockedError)) {
-                throw err;
-            }
-            // `--allow-read-index` explicitly bypasses a held lease: the server must start and all
-            // file operations must work as usual. This process does not own the di-lock line, so it
-            // cannot heartbeat or release it; saves still go through because this lease has no
-            // verifyStillOwned/currentLockRecord hooks. The first save rewrites the message without
-            // the foreign lock line, which fences the old owner on its next verification.
-            Log.warn(
-                "[DiscordIndexStore]",
-                "--allow-read-index: the index is locked by another process; starting anyway in forced write mode. Concurrent writers can corrupt the index.",
-            );
-            this.lease = {
-                mode: "write",
-                ownerId: "forced-write-" + process.pid + "-" + randomUUID(),
-                release: async () => undefined,
-            };
-        }
+        this.lease = await this.indexLock.acquire(
+            { guildId: this.deps.guildId, metaChannelId: this.deps.getMetaChannel().id },
+        );
         return this.lease;
     }
 
@@ -203,10 +183,11 @@ export default class DiscordIndexStore implements IndexStore {
             // message and reports whether our token is still the one in it; a lost lease also
             // fences the owning process read-only via onLost.
             const lease = this.lease;
-            if (this.deps.indexLockEnabled !== false && lease?.verifyStillOwned && !(await lease.verifyStillOwned())) {
+            const lockEnabled = this.deps.indexLockEnabled === true;
+            if (lockEnabled && lease?.verifyStillOwned && !(await lease.verifyStillOwned())) {
                 throw new DiFSIndexLockedError("Index lock was lost to another process; refusing to save over its index");
             }
-            const lockRecord = lease?.currentLockRecord?.();
+            const lockRecord = lockEnabled ? lease?.currentLockRecord?.() : undefined;
 
             await this.metadataMessage!.edit({
                 files: [{

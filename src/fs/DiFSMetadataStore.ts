@@ -28,7 +28,7 @@ export interface DiFSMetadataHost {
     maxWaitMs?: number;
     /** First retry delay after a failed save, in milliseconds. Default 1s. */
     retryDelayMs?: number;
-    /** True in read-only index mode: dirty marking is a no-op and saves are refused. */
+    /** True while the index is fenced read-only: dirty marking is a no-op and saves are refused. */
     isReadOnly(): boolean;
 }
 

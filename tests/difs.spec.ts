@@ -298,31 +298,24 @@ test("the di-lock line round-trips through parse/insert/replace/remove without t
     assert.is(removed, content, "removal restores the original content byte for byte");
 });
 
-test("Discord lock: claim, refusal of a second writer, read lease, and release removes only our token", async () => {
+test("Discord lock: claim, refusal of a second writer, and release removes only our token", async () => {
     const fake = fakeMetadataHost("DiscordFS Metadata ✔\n\nLast saved: x");
     // Fast heartbeat: the watching second writer proves the owner alive from its next beat.
     const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 25, staleMs: 75 });
     const info = { guildId: "g1", metaChannelId: "m1" };
 
-    const lease = await lock.acquire(info, { allowReadIndex: false });
-    assert.is(lease.mode, "write");
+    const lease = await lock.acquire(info);
     assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId);
     assert.ok(fake.state.content.includes("Last saved: x"), "claim preserved the rest of the message");
 
     let refused: unknown;
     try {
-        await lock.acquire(info, { allowReadIndex: false });
+        await lock.acquire(info);
     } catch (err) {
         refused = err;
     }
     assert.ok(refused instanceof DiFSIndexLockedError, "second writer refused: " + String(refused));
     assert.not.ok(String(refused).includes("pid"), "refusal carries no pid/host diagnostics");
-
-    const reader = await lock.acquire(info, { allowReadIndex: true });
-    assert.is(reader.mode, "read");
-    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId, "a read lease edits nothing");
-    await reader.release();
-    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId, "read release touches nothing");
 
     await lease.release();
     assert.is(parseDiFSMetadataLock(fake.state.content), undefined, "release removed our token line");
@@ -330,38 +323,15 @@ test("Discord lock: claim, refusal of a second writer, read lease, and release r
     await lease.release(); // idempotent
     assert.is(parseDiFSMetadataLock(fake.state.content), undefined);
 
-    const again = await lock.acquire(info, { allowReadIndex: false });
-    assert.is(again.mode, "write", "the index is claimable again after cleanup");
+    const again = await lock.acquire(info);
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, again.ownerId, "the index is claimable again after cleanup");
     await again.release();
 });
 
-test("Discord lock: read mode does not read or edit a foreign lock", async () => {
-    let reads = 0;
-    let edits = 0;
-    const foreign = lockRecord({ token: "foreign-token", heartbeatAt: new Date().toISOString() });
-    const host = {
-        readMetadataContent: async () => {
-            reads++;
-            return { content: withDiFSIndexLockLine("DiscordFS Metadata ✔", foreign), editedAt: Date.now() };
-        },
-        editMetadataContent: async () => {
-            edits++;
-        },
-    };
-    const lock = new DiscordDiFSIndexLock(host, { settleMs: 0 });
-
-    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: true });
-
-    assert.is(lease.mode, "read");
-    assert.is(reads, 0, "read mode must not even read the metadata message for the lock");
-    assert.is(edits, 0, "read mode must not edit the metadata message");
-    await lease.release();
-    assert.is(reads, 0);
-    assert.is(edits, 0);
-});
-
-test("Discord index store: --allow-read-index takes the normal write lease when the index is free", async () => {
-    const fake = fakeMetaChannel("DiscordFS Metadata ✔");
+test("Discord index store: default (locking off) takes a no-op lease and never touches the lock line", async () => {
+    const base = "DiscordFS Metadata ✔";
+    const foreign = lockRecord({ token: "foreign-token" });
+    const fake = fakeMetaChannel(withDiFSIndexLockLine(base, foreign));
     const store = new DiscordIndexStore({
         client: {} as any,
         getMetaChannel: () => fake.channel as any,
@@ -373,18 +343,19 @@ test("Discord index store: --allow-read-index takes the normal write lease when 
     });
     await store.locateOrCreate();
 
-    const lease = await store.acquireLease(undefined, { allowReadIndex: true });
-
-    assert.is(lease.mode, "write");
-    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId, "it owns the lock line");
+    const lease = await store.acquireLease(undefined);
+    assert.is(lease.ownerId, "index-lock-disabled");
+    assert.is(lease.verifyStillOwned, undefined, "no lock verification hooks when locking is off");
+    assert.is(lease.currentLockRecord, undefined, "no heartbeat/lock record when locking is off");
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "the existing lock line was not touched");
     await lease.release();
-    assert.is(parseDiFSMetadataLock(fake.state.content), undefined);
+    assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "release leaves the lock line untouched");
 });
 
-test("Discord index store: --allow-read-index starts in forced write mode when another writer holds the lock", async () => {
+test("Discord index store: --index-lock refuses a second writer while the owner heartbeats", async () => {
     const base = "DiscordFS Metadata ✔";
     const fake = fakeMetaChannel(withDiFSIndexLockLine(base, lockRecord({ token: "foreign-token" })));
-    // The foreign owner is alive: its heartbeat advances, so a normal writer is refused.
+    // The foreign owner is alive: its heartbeat advances, so a writer with locking enabled refuses.
     const heartbeat = setInterval(() => {
         fake.state.content = withDiFSIndexLockLine(base, lockRecord({ token: "foreign-token" }));
         fake.state.editedAt = Date.now();
@@ -396,6 +367,7 @@ test("Discord index store: --allow-read-index starts in forced write mode when a
             guildId: "g1",
             metaName: "meta",
             settleMs: 0,
+            indexLockEnabled: true,
             getTreeSizeBytes: () => 0,
             saveToDriveFallback: () => {},
         });
@@ -403,17 +375,12 @@ test("Discord index store: --allow-read-index starts in forced write mode when a
 
         let refused: unknown;
         try {
-            await store.acquireLease(undefined, { allowReadIndex: false });
+            await store.acquireLease(undefined);
         } catch (err) {
             refused = err;
         }
-        assert.ok(refused instanceof DiFSIndexLockedError, "a normal writer is still refused: " + String(refused));
-
-        const lease = await store.acquireLease(undefined, { allowReadIndex: true });
-        assert.is(lease.mode, "write", "forced start is a normal writer, not a read-only inspection");
-        assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "it does not steal the foreign lock line");
-        await lease.release();
-        assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "release leaves the foreign lock alone");
+        assert.ok(refused instanceof DiFSIndexLockedError, "second writer refused: " + String(refused));
+        assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "the owner's lock line is untouched");
     } finally {
         clearInterval(heartbeat);
     }
@@ -424,7 +391,7 @@ test("Discord lock: a stale owner's token is taken over", async () => {
     const fake = fakeMetadataHost(withDiFSIndexLockLine("DiscordFS Metadata ✔", stale), Date.now() - 600_000);
     const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
 
-    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" });
     assert.not.ok(lease.ownerId === "old-token", "a fresh token replaced the stale one");
     assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId);
     await lease.release();
@@ -435,15 +402,14 @@ test("Discord lock: a fresh-but-silent owner's lock is taken over in the same at
     // Owner claims, then "crashes": its 60s heartbeat never fires during the test, so the
     // fresh stamp on its lock line never advances again.
     const ownerLock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
-    const ownerLease = await ownerLock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    const ownerLease = await ownerLock.acquire({ guildId: "g1", metaChannelId: "m1" });
     assert.is(parseDiFSMetadataLock(fake.state.content)?.token, ownerLease.ownerId);
 
     const challenger = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 25, staleMs: 150 });
     const startedAt = Date.now();
-    const lease = await challenger.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    const lease = await challenger.acquire({ guildId: "g1", metaChannelId: "m1" });
     const elapsedMs = Date.now() - startedAt;
 
-    assert.is(lease.mode, "write", "the challenger took over without a manual retry");
     assert.not.ok(lease.ownerId === ownerLease.ownerId, "a fresh token replaced the dead owner's");
     assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId);
     assert.ok(elapsedMs >= 100 && elapsedMs < 5_000, "takeover waited out the stale window only (" + elapsedMs + "ms)");
@@ -467,10 +433,9 @@ test("Discord lock: locally-dead same-host owner is taken over instantly, withou
     // Default-scale stale window (15s): the takeover must not wait for it.
     const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
     const startedAt = Date.now();
-    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" });
     const elapsedMs = Date.now() - startedAt;
 
-    assert.is(lease.mode, "write");
     assert.not.ok(lease.ownerId === "dead-owner");
     assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId);
     assert.ok(elapsedMs < 2_000, "dead same-host pid bypassed the stale window (" + elapsedMs + "ms)");
@@ -489,7 +454,7 @@ test("Discord lock: an in-flight heartbeat cannot resurrect the lock line after 
         },
     };
     const lock = new DiscordDiFSIndexLock(slowHost, { settleMs: 0, heartbeatMs: 10, staleMs: 30 });
-    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" });
 
     await sleep(35); // let a heartbeat get in flight
     await lease.release();
@@ -517,7 +482,7 @@ test("Discord lock: a claim overwritten inside the settle window loses to the su
 
     let refused: unknown;
     try {
-        await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+        await lock.acquire({ guildId: "g1", metaChannelId: "m1" });
     } catch (err) {
         refused = err;
     } finally {
@@ -532,7 +497,7 @@ test("Discord lock: a claim overwritten inside the settle window loses to the su
 test("Discord lock: losing the lock fences via verifyStillOwned and release never removes a foreign token", async () => {
     const fake = fakeMetadataHost("DiscordFS Metadata ✔");
     const lock = new DiscordDiFSIndexLock(fake.host, { settleMs: 0, heartbeatMs: 60_000 });
-    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" });
 
     let lostCalls = 0;
     lease.onLost = () => { lostCalls++; };
@@ -553,7 +518,7 @@ test("Discord lock: losing the lock fences via verifyStillOwned and release neve
     assert.is(parseDiFSMetadataLock(fake.state.content)?.token, "foreign-token", "release left the foreign token alone");
 });
 
-test("the running app carries its lock token in the metadata message and removes it on shutdown", async () => {
+test("the running app carries its lock token in the metadata message and removes it on shutdown with --index-lock", async () => {
     let metaChannel: any;
     let duringContent = "";
     await withApp(async (t) => {
@@ -561,13 +526,25 @@ test("the running app carries its lock token in the metadata message and removes
         const messages = await metaChannel.messages.fetch({ limit: 1 });
         duringContent = [...messages.values()][0].content;
         assert.ok(parseDiFSMetadataLock(duringContent), "lock token present while running: " + duringContent.split("\n")[1]);
-    });
+    }, { indexLockEnabled: true });
 
     assert.ok(duringContent.includes("di-lock:"), "the token was in the message during the run");
     const messages = await metaChannel!.messages.fetch({ limit: 1 });
     const afterContent = [...messages.values()][0].content;
     assert.is(parseDiFSMetadataLock(afterContent), undefined, "shutdown cleanup removed the token line");
     assert.ok(afterContent.includes("DiscordFS Metadata"), "the metadata message itself is intact after cleanup");
+});
+
+test("by default the running app takes no index lock and leaves the metadata message untouched", async () => {
+    let metaChannel: any;
+    await withApp(async (t) => {
+        metaChannel = t.app.getRuntime().getMetadataChannel();
+        const message = [...(await metaChannel.messages.fetch({ limit: 1 })).values()][0] as any;
+        assert.is(parseDiFSMetadataLock(message.content), undefined, "no lock line was written at startup");
+        assert.not.ok(message.content.includes("di-lock:"));
+    });
+    const message = [...(await metaChannel!.messages.fetch({ limit: 1 })).values()][0] as any;
+    assert.is(parseDiFSMetadataLock(message.content), undefined, "shutdown left no lock line behind");
 });
 
 test("Discord lock: a claim overwritten by a legacy saver (no lock line) retries and eventually sticks", async () => {
@@ -584,8 +561,7 @@ test("Discord lock: a claim overwritten by a legacy saver (no lock line) retries
         },
     };
     const lock = new DiscordDiFSIndexLock(host, { settleMs: 0, heartbeatMs: 60_000 });
-    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" }, { allowReadIndex: false });
-    assert.is(lease.mode, "write");
+    const lease = await lock.acquire({ guildId: "g1", metaChannelId: "m1" });
     assert.is(parseDiFSMetadataLock(fake.state.content)?.token, lease.ownerId);
     assert.ok(edits >= 2, "the claim was retried after vanishing");
     await lease.release();

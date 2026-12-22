@@ -186,6 +186,7 @@ export class DiscordRuntime implements IProviderRuntime, IDiscordProviderHost {
         } else if (indexProviderId === "local") {
             return new LocalFileIndexStore(
                 deps.indexLocalPath ?? path.join(os.tmpdir(), "dicloud", "index.json"),
+                deps.indexLockEnabled === true,
             );
         }
         return new StubIndexStore(indexProviderId);

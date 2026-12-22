@@ -473,7 +473,7 @@ export async function startTestApp(
         stagingDirectory: stagingOverrides.directory ?? stagingDirectory,
         stagingFallbackDirectories: stagingOverrides.fallbackDirectories ?? overrides.stagingFallbackDirectories ?? [],
         snapshotDirectory,
-        // The index lock is claimed in the metadata message; tests do not wait out its settle window.
+        // Only used by tests that enable index locking; tests never wait out its settle window.
         indexLockSettleMs: overrides.indexLockSettleMs ?? 0,
         // Short retry delays: the tests should not wait seconds for what production tolerates.
         stagingFlushRetryDelayMs: stagingOverrides.flushRetryDelayMs ?? 20,

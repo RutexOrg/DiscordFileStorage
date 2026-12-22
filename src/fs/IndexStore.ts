@@ -11,9 +11,9 @@ import Log from "../Log.js";
  * The index is the control plane; provider chunks are the data plane, and the two are independent:
  * the index may live on one provider while chunks live anywhere. The Discord implementation keeps
  * today's behaviour exactly (the `discordfs.json` attachment of the metadata message, with the
- * single-writer lease claimed inside that message). A local-file implementation serves tests and
- * standalone setups. Other providers (e.g. a Telegram-backed index) slot in behind this interface
- * without touching the core.
+ * optional single-writer lease claimed inside that message when index locking is enabled). A
+ * local-file implementation serves tests and standalone setups. Other providers (e.g. a
+ * Telegram-backed index) slot in behind this interface without touching the core.
  */
 export interface IndexStore {
     /** Id of the backend holding the index ("discord", "local", …). */
@@ -23,8 +23,11 @@ export interface IndexStore {
      * handle is opaque to callers and passed back to the other methods.
      */
     locateOrCreate(options?: { createIfMissing?: boolean }): Promise<unknown>;
-    /** Takes the single-writer lease on the index (or a read lease for inspection). */
-    acquireLease(location: unknown, options: { allowReadIndex: boolean }): Promise<DiFSIndexLease>;
+    /**
+     * Takes the optional single-writer lease on the index. Providers only do real locking work
+     * when the app enabled index locking (--index-lock); without it this is a no-op lease.
+     */
+    acquireLease(location: unknown): Promise<DiFSIndexLease>;
     /** Loads the current index image. */
     load(location: unknown): Promise<DirectoryJSON>;
     /** Persists one index image (the metadata store guarantees serialized, newest-first saves). */
@@ -71,7 +74,7 @@ export class StubIndexStore implements IndexStore {
 export class LocalFileIndexStore implements IndexStore {
     public readonly providerId = "local";
 
-    constructor(private readonly filePath: string) {}
+    constructor(private readonly filePath: string, private readonly indexLockEnabled = false) {}
 
     public async locateOrCreate(options: { createIfMissing?: boolean } = {}): Promise<unknown> {
         if (!fs.existsSync(this.filePath)) {
@@ -84,10 +87,15 @@ export class LocalFileIndexStore implements IndexStore {
         return this.filePath;
     }
 
-    public async acquireLease(_location: unknown, options: { allowReadIndex: boolean }): Promise<DiFSIndexLease> {
+    public async acquireLease(_location: unknown): Promise<DiFSIndexLease> {
+        if (!this.indexLockEnabled) {
+            return {
+                ownerId: "index-lock-disabled",
+                release: async () => undefined,
+            };
+        }
         let released = false;
         const lease: DiFSIndexLease = {
-            mode: options.allowReadIndex ? "read" : "write",
             ownerId: "local-" + process.pid,
             onLost: undefined,
             isLost: () => false,

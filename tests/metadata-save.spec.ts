@@ -3,7 +3,6 @@ import path from "path";
 
 import { MinimalDiscordClient } from "../src/discord/MinimalDiscordClient.js";
 import DiFSMetadataStore from "../src/fs/DiFSMetadataStore.js";
-import { withDiFSIndexLockLine } from "../src/fs/DiFSMetadataLock.js";
 import type { DirectoryJSON } from "memfs/lib/volume.js";
 import { del, listFiles, request, sleep, startTestApp, test, waitFor, withApp, type TestApp } from "./_helpers.js";
 import { assert } from "./assert";
@@ -213,14 +212,14 @@ test("shutdown skips the provider metadata save when auto-save is up to date, bu
 
         assert.is(
             t.discord.stats().edits,
-            editsBeforeShutdown + 1,
-            "only the lock release edited the metadata message; no shutdown provider save",
+            editsBeforeShutdown,
+            "no shutdown edit at all with index locking off",
         );
         const metadataMessage = t.discord.getMessages(metadataChannel.id)[0];
         assert.is(
             metadataMessage.content,
-            withDiFSIndexLockLine(contentBeforeShutdown, null),
-            "metadata content was not rewritten at shutdown beyond removing the lock line",
+            contentBeforeShutdown,
+            "metadata content was left untouched at shutdown",
         );
 
         const names = listFiles(t.snapshotDirectory);

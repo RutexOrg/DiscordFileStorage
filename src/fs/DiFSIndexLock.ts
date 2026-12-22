@@ -1,22 +1,19 @@
 import type { DiFSMetadataLockRecord } from "./DiFSMetadataLock.js";
 
 /**
- * The single-writer lease on one filesystem index (one guild + metadata channel pair).
+ * The optional single-writer lease on one filesystem index (one guild + metadata channel pair).
  *
- * Exactly one process may *write* an index. A second process that finds the lease held refuses
- * to boot — unless it was started with `--allow-read-index`, in which case it loads the index
- * read-only for inspection. Ownership is determined solely by the lock token recorded in the
- * metadata message itself (see DiscordDiFSIndexLock); there is no host-local mechanism.
+ * Locking is only used when explicitly enabled (`--index-lock` / INDEX_LOCK). With it enabled,
+ * exactly one process may *write* an index: a second process that finds the lease held refuses
+ * to boot. Ownership is determined solely by the lock token recorded in the metadata message
+ * itself (see DiscordDiFSIndexLock); there is no host-local mechanism.
  */
 export interface DiFSIndexLockInfo {
     guildId: string;
     metaChannelId: string;
 }
 
-export type DiFSIndexLeaseMode = "write" | "read";
-
 export interface DiFSIndexLease {
-    readonly mode: DiFSIndexLeaseMode;
     readonly ownerId: string;
     release(): Promise<void>;
     /**
@@ -33,13 +30,8 @@ export interface DiFSIndexLease {
     currentLockRecord?: () => DiFSMetadataLockRecord | undefined;
 }
 
-export interface DiFSIndexLockOptions {
-    /** Load the index read-only instead of refusing when another process owns it. */
-    allowReadIndex: boolean;
-}
-
 export interface DiFSIndexLock {
-    acquire(info: DiFSIndexLockInfo, options: DiFSIndexLockOptions): Promise<DiFSIndexLease>;
+    acquire(info: DiFSIndexLockInfo): Promise<DiFSIndexLease>;
 }
 
 export class DiFSIndexLockedError extends Error {
