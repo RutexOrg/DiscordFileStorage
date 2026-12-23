@@ -70,6 +70,43 @@ test("MinimalDiscordClient message.edit sends files as multipart/form-data, not 
     }
 });
 
+test("MinimalDiscordClient messages.fetch(id) returns the message with its attachments", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/channels/c1/messages/m1")) {
+            return new Response(JSON.stringify({
+                id: "m1",
+                channel_id: "c1",
+                attachments: [{ id: "a1", filename: "chunk.bin", size: 4, url: "https://cdn.example/chunk.bin" }],
+            }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url.endsWith("/channels/c1")) {
+            return new Response(JSON.stringify({ id: "c1", type: 0, name: "files" }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }
+        // A buggy string fetch falls through to the list endpoint; returning messages here would
+        // reproduce the old `undefined.attachments` crash instead of failing the URL assertion.
+        return new Response(JSON.stringify([{ id: "m1", channel_id: "c1", attachments: [] }]), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+        });
+    }) as typeof fetch;
+
+    try {
+        const client = new MinimalDiscordClient();
+        client.token = "test-token";
+        const channel = await client.channels.fetch("c1");
+        const message = await channel.messages.fetch("m1");
+        assert.is(message.id, "m1", "single message id is preserved");
+        assert.is(message.attachments.first()?.url, "https://cdn.example/chunk.bin", "attachment URL is readable");
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
 test("DiFSMetadataStore coalesces changes into one debounced save after inactivity", async () => {
     let saves = 0;
     const store = new DiFSMetadataStore({

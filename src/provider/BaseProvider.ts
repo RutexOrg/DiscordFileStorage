@@ -18,6 +18,8 @@ export const ENCRYPTION_RECORD_TAG_SIZE = 16;
 export interface IStagedCipher {
     /** Null for an unencrypted file: the staged bytes are the plaintext. */
     readonly encryptor: IRecordEncryptor | null;
+    /** Encryption record sizes (stored = plaintext + GCM tag); null for an unencrypted file. */
+    readonly recordSizes: { plain: number; saved: number } | null;
     /** Turns the provider-ready staged stream back into plaintext for a local WebDAV GET. */
     decrypt(source: Readable): Readable;
 }
@@ -222,10 +224,12 @@ export default abstract class BaseProvider {
 
     public createStagedCipher(file: IFile): IStagedCipher {
         if (!file.encrypted) {
-            return { encryptor: null, decrypt: (source) => source };
+            return { encryptor: null, recordSizes: null, decrypt: (source) => source };
         }
+        const plain = this.encryptionRecordPlainSizeFor(file, true);
         return {
-            encryptor: createRecordEncryptor(this.keyFor(file.salt), file.iv, this.encryptionRecordPlainSizeFor(file, true)),
+            encryptor: createRecordEncryptor(this.keyFor(file.salt), file.iv, plain),
+            recordSizes: { plain, saved: plain + ENCRYPTION_RECORD_TAG_SIZE },
             decrypt: (source) => this.decryptStagedStream(source, file),
         };
     }

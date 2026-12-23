@@ -1,3 +1,4 @@
+import * as fs from "fs";
 import http from "http";
 import { assert } from "./assert";
 import {
@@ -612,6 +613,68 @@ test("while Discord is slow, a ranged GET on the HTTP endpoint is served from th
         await expectStagingEmpty(t.stagingDirectory);
         assert.ok((await request(t.baseUrl, "GET", "/http/staged.bin", {})).body.equals(data));
     });
+});
+
+test("while Discord is slow, an encrypted ranged GET is served exactly from the staged copy", async () => {
+    await withApp(async (t) => {
+        const release = t.discord.holdSends();
+        const data = makeData(1024 * 1024, 51);
+        assert.is((await request(t.baseUrl, "PUT", "/http/enc-staged.bin", { body: data })).status, 201);
+        assert.equal(filesChannelMessages(t.discord), [], "nothing reached Discord yet");
+
+        const ranges = [
+            { start: 0, end: 0 },
+            { start: 1, end: 2 },
+            { start: SMALL_CHUNK - 7, end: SMALL_CHUNK + 7 },
+            { start: 2 * SMALL_CHUNK - 1, end: 2 * SMALL_CHUNK + 1 },
+            { start: data.length - 5, end: data.length - 1 },
+        ];
+        for (const { start, end } of ranges) {
+            const r = await request(t.baseUrl, "GET", "/http/enc-staged.bin", {
+                headers: { Range: `bytes=${start}-${end}` },
+            });
+            assert.is(r.status, 206, `range ${start}-${end}`);
+            assert.is(r.headers["content-range"], `bytes ${start}-${end}/${data.length}`);
+            assert.ok(r.body.equals(data.subarray(start, end + 1)), `the staged copy serves bytes ${start}-${end}`);
+        }
+
+        release();
+        await expectStagingEmpty(t.stagingDirectory);
+        assert.ok((await request(t.baseUrl, "GET", "/http/enc-staged.bin", {})).body.equals(data));
+    }, { chunkSize: SMALL_CHUNK, encryptPassword: "test-password" });
+});
+
+test("encrypted staged range reads start at the overlapping record, not at the beginning of the file", async () => {
+    await withApp(async (t) => {
+        const release = t.discord.holdSends();
+        const data = makeData(3 * SMALL_CHUNK + 123, 52);
+        assert.is((await request(t.baseUrl, "PUT", "/http/enc-staged-prefix.bin", { body: data })).status, 201);
+        assert.equal(filesChannelMessages(t.discord), [], "nothing reached Discord yet");
+
+        const live = t.app.getStaging().getLive("/enc-staged-prefix.bin");
+        const stagedFile = (live as unknown as { filePath?: string } | undefined)?.filePath;
+        assert.ok(stagedFile, "the live staged upload exposes its local file path");
+
+        // Corrupt the first encryption record on disk. A range in a later record still has to be served
+        // correctly, which is only possible when the prefix is neither read nor decrypted.
+        const fd = fs.openSync(stagedFile!, "r+");
+        try {
+            fs.writeSync(fd, Buffer.from([0xff]), 0, 1, 10);
+        } finally {
+            fs.closeSync(fd);
+        }
+
+        const start = 2 * SMALL_CHUNK + 10;
+        const end = start + 99;
+        const ranged = await request(t.baseUrl, "GET", "/http/enc-staged-prefix.bin", {
+            headers: { Range: `bytes=${start}-${end}` },
+        });
+        assert.is(ranged.status, 206);
+        assert.ok(ranged.body.equals(data.subarray(start, end + 1)), "only the overlapping record is needed");
+
+        release();
+        await expectStagingEmpty(t.stagingDirectory);
+    }, { chunkSize: SMALL_CHUNK, encryptPassword: "test-password" });
 });
 
 test("small chunks: random ranged GETs on the HTTP endpoint download only overlapping chunks", async () => {

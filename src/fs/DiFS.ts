@@ -2,7 +2,7 @@ import path from "path";
 import { Readable, type Writable } from "stream";
 import VolumeEx from "../file/VolumeEx.js";
 import { createVFile, type IFile } from "../file/IFile.js";
-import BaseProvider, { sliceByteRange, type IByteRange } from "../provider/BaseProvider.js";
+import BaseProvider, { type IByteRange } from "../provider/BaseProvider.js";
 import { chunkRefsOf } from "../provider/chunkModel.js";
 import StagingArea from "../staging/StagingArea.js";
 import DownloadStaging from "../staging/DownloadStaging.js";
@@ -493,10 +493,7 @@ export default class DiFS {
             const complete = live.sealed || (live.declaredSize !== null && (await live.waitUntilSealed()));
             if (complete && !live.isTerminal && live.hasLocalCopy && live.finalSize !== null && staging.getLive(fp) === live) {
                 try {
-                    const raw = await live.createCompleteReadStream!();
-                    const stream = options.range
-                        ? sliceByteRange(raw, options.range.start, options.range.end - options.range.start + 1)
-                        : raw;
+                    const stream = await live.createCompleteReadStream!(options.range);
                     Log.info("[DiFS]", "Serving the staged copy: " + fp);
                     this.activeReadHandles++;
                     let closed = false;

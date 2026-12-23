@@ -3,7 +3,7 @@ import path from "path";
 import { randomUUID } from "crypto";
 import { Readable, Writable } from "stream";
 import { IFile } from "../file/IFile.js";
-import type { IStagedCipher } from "../provider/BaseProvider.js";
+import { sliceByteRange, type IByteRange, type IStagedCipher } from "../provider/BaseProvider.js";
 import {
     IUploadHooks,
     IUploadSession,
@@ -175,35 +175,65 @@ export default class StagedUpload implements IUploadSession {
     }
 
     /**
-     * A read stream over the complete staged file, used to answer a WebDAV GET while the provider flush is
-     * still running. Only valid once the client is done (`sealed`): before that the file is a prefix.
+     * A read stream over the staged file, or over the inclusive plaintext `range` of it, used to answer a
+     * GET while the provider flush is still running. Only valid once the client is done (`sealed`): before
+     * that the file is a prefix.
      *
-     * When encryption is enabled the file holds provider-ready ciphertext, so the stream is decrypted on the
-     * fly; the client still receives the plaintext it uploaded. The handle is deliberately not one of
+     * A range opens the local file at the requested offset instead of reading from the start. For an
+     * encrypted file the staged bytes are provider-format records, so the stream opens at the first
+     * overlapping record, decrypts from that record boundary and slices inside the record; the prefix
+     * before the range is never read or decrypted.
+     *
+     * When encryption is enabled the file holds ciphertext, so the stream is decrypted on the fly; the
+     * client still receives the plaintext it uploaded. The handle is deliberately not one of
      * `readerHandles`: a commit removes the staged file while this stream may still be delivering it, and
      * `release()` closes the flusher's handles. The open descriptor keeps the data readable (on POSIX) until
      * the stream ends or is destroyed.
      */
-    public async createCompleteReadStream(): Promise<Readable> {
+    public async createCompleteReadStream(range?: IByteRange): Promise<Readable> {
         if (!this.sealed || this.finalSize === null) {
             throw new Error("Staged file is not complete yet: " + this.targetPath);
         }
         if (this.finalSize === 0) {
             return Readable.from([]);
         }
+
+        const start = range ? Math.max(0, range.start) : 0;
+        const end = range ? Math.min(range.end, this.finalSize - 1) : this.finalSize - 1;
+        if (range && (start > end || end < 0)) {
+            return Readable.from([]);
+        }
+        const length = end - start + 1;
+
+        // Stored offsets on disk: identical to plaintext offsets unless the staged file is encrypted.
+        let storedStart = start;
+        let storedEnd = end;
+        let skip = 0;
+        const recordSizes = this.cipher?.recordSizes;
+        if (recordSizes) {
+            const firstRecord = Math.floor(start / recordSizes.plain);
+            const lastRecord = Math.floor(end / recordSizes.plain);
+            storedStart = firstRecord * recordSizes.saved;
+            storedEnd = Math.min(this.writePosition - 1, (lastRecord + 1) * recordSizes.saved - 1);
+            skip = start - firstRecord * recordSizes.plain;
+        }
+
         const handle = await fs.promises.open(this.filePath, "r");
-        const stream = handle.createReadStream({
-            start: 0,
-            end: this.writePosition - 1,
+        const stored = handle.createReadStream({
+            start: storedStart,
+            end: storedEnd,
             autoClose: true,
             highWaterMark: this.options.readBlockSize,
         });
         // `createReadStream()` closes the descriptor on `autoClose`, but the FileHandle itself must also be
         // closed explicitly (Node treats a handle collected without close() as an uncaught exception).
-        stream.once("close", () => {
+        stored.once("close", () => {
             handle.close().catch(() => undefined);
         });
-        return this.cipher ? this.cipher.decrypt(stream) : stream;
+        const stream = this.cipher ? this.cipher.decrypt(stored) : stored;
+        // Encrypted streams are record-aligned (and therefore wider than the requested slice); plaintext
+        // streams are already opened on the exact byte range.
+        return range && recordSizes ? sliceByteRange(stream, skip, length) : stream;
     }
 
     /** Deletes the staged file. Idempotent; safe to call while a reader is still closing. */

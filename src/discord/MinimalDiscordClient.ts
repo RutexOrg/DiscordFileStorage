@@ -103,6 +103,13 @@ export class MinimalDiscordClient implements IDiscordClient {
   }
 
   private async fetchMessages(channelId: string, options?: any): Promise<any> {
+    // discord.js accepts both fetch(id) and fetch({ message: id, force }) for a single message.
+    // Missing the string form made fetchFilesChannelAttachmentUrl receive the *list* result
+    // instead of a Message (and fail on `.attachments`).
+    if (typeof options === "string") {
+      const raw = await this.request("GET", `/channels/${channelId}/messages/${options}`);
+      return this.wrapMessage(raw);
+    }
     if (options && typeof options === "object" && "message" in options) {
       const raw = await this.request("GET", `/channels/${channelId}/messages/${options.message}`);
       return this.wrapMessage(raw);

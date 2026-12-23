@@ -2,6 +2,7 @@ import os from "os";
 import path from "path";
 import type { Readable, Writable } from "stream";
 import type { IChunkInfo, IFile } from "../file/IFile.js";
+import type { IByteRange } from "../provider/BaseProvider.js";
 
 /**
  * Lifecycle of one upload session.
@@ -127,8 +128,11 @@ export interface IUploadSession {
     onTerminal(listener: (session: IUploadSession, error?: Error) => void): void;
     waitUntilSealed(): Promise<boolean>;
     createWriter(): Writable;
-    /** Only staged sessions have a complete local copy that can be served while the provider catches up. */
-    createCompleteReadStream?(): Promise<Readable>;
+    /**
+     * Only staged sessions have a complete local copy that can be served while the provider catches up.
+     * `range` is an inclusive plaintext range; the returned stream then holds exactly that slice.
+     */
+    createCompleteReadStream?(range?: IByteRange): Promise<Readable>;
     toDebugString(): string;
 }
 

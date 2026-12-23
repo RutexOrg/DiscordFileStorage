@@ -509,7 +509,7 @@ function buildShellHtml(relativePath: string): string {
         <div class="table-scroll relative shadow-2xl sm:rounded-2xl border border-[#1e293b] bg-[#0f172a]/70 min-h-[60vh]">
             <table class="w-full text-sm text-left text-slate-400 table-fixed">
                 <colgroup>
-                    <col style="width:25%"><col style="width:7%"><col style="width:8%"><col style="width:12%"><col style="width:13%"><col style="width:35%">
+                    <col style="width:22%"><col style="width:7%"><col style="width:8%"><col style="width:11%"><col style="width:12%"><col style="width:40%">
                 </colgroup>
                 <thead class="text-xs text-slate-300 uppercase bg-slate-800/80">
                     <tr>
@@ -673,14 +673,23 @@ function buildShellHtml(relativePath: string): string {
         .row-action:hover { background: #334155; color: #fff; }
         .row-action-danger { color: #fca5a5; border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.10); }
         .row-action-danger:hover { background: rgba(239,68,68,0.22); color: #fecaca; }
-        /* Six fixed slots — Download/ZIP, Preview, Edit, Rename, Copy, Delete. Every row uses
+        /* Six fixed slots — Download/ZIP, URL, Preview, Rename, Copy, Delete. Every row uses
            the same grid, and a missing button leaves its slot empty, so the buttons that do
            exist sit at identical x positions and sizes in every row (both edges converge). */
-        .row-actions-row { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.375rem; width: 100%; align-items: stretch; }
+        .row-actions-row { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0.375rem; width: 100%; align-items: stretch; }
         .row-actions-row .zip-link { width: 100%; height: 100%; justify-content: center; }
         .action-slot { min-width: 0; min-height: 1px; }
         .row-action-download { color: #6ee7b7; border-color: rgba(16,185,129,0.45); background: rgba(16,185,129,0.10); }
         .row-action-download:hover { background: rgba(16,185,129,0.22); color: #a7f3d0; }
+        .row-action-url { color: #c7d2fe; border-color: rgba(99,102,241,0.45); background: rgba(99,102,241,0.10); }
+        .row-action-url:hover { background: rgba(99,102,241,0.22); color: #e0e7ff; }
+        .url-split { display: flex; width: 100%; height: 100%; gap: 2px; min-width: 0; }
+        .url-split .row-action { flex: 1 1 auto; padding-left: 0.25rem; padding-right: 0.25rem; }
+        .url-split .url-caret { flex: 0 0 1.15rem; padding: 0; font-size: 0.6rem; }
+        .url-menu { position: fixed; z-index: 70; min-width: 13rem; padding: 0.25rem; border: 1px solid #334155; border-radius: 0.65rem; background: #0f172a; box-shadow: 0 14px 34px rgba(0,0,0,0.55); }
+        .url-menu button { display: flex; flex-direction: column; align-items: flex-start; width: 100%; padding: 0.4rem 0.55rem; border: 0; border-radius: 0.4rem; background: transparent; color: #cbd5e1; font-size: 0.72rem; font-weight: 600; text-align: left; cursor: pointer; }
+        .url-menu button:hover, .url-menu button:focus { background: rgba(99,102,241,0.18); color: #fff; outline: none; }
+        .url-menu .url-menu-note { margin-top: 0.1rem; color: #64748b; font-size: 0.62rem; font-weight: 500; }
         #btn-delete-confirm:disabled, #btn-delete2-confirm:disabled { opacity: 0.45; cursor: not-allowed; }
         #btn-delete-confirm:not(:disabled), #btn-delete2-confirm { color: #fecaca; border-color: rgba(239,68,68,0.5); background: rgba(239,68,68,0.14); }
         #btn-delete-confirm:not(:disabled):hover, #btn-delete2-confirm:hover { background: rgba(239,68,68,0.25); color: #fff; }
@@ -710,6 +719,7 @@ function buildShellHtml(relativePath: string): string {
         import Pdf01Icon from 'https://unpkg.com/@hugeicons/core-free-icons@4.4.0/dist/esm/Pdf01Icon.js';
         import File01Icon from 'https://unpkg.com/@hugeicons/core-free-icons@4.4.0/dist/esm/File01Icon.js';
         const REL = ${JSON.stringify(relativePath)};
+        const WEBDAV_PATH = ${JSON.stringify(relativePath.replace(/^\/+|\/+$/g, ""))};
         function pathFromLocation() {
             let p = location.hash ? location.hash.slice(1) : (location.pathname || "/");
             try { p = decodeURIComponent(p); } catch (e) {}
@@ -775,6 +785,109 @@ function buildShellHtml(relativePath: string): string {
                 .map(function (seg) { return encodeURIComponent(seg); }).join("/");
         }
         function urlForEntry(p) { return "/" + encodeVirtualPath(p); }
+
+        function absoluteEntryUrl(entryPath, format) {
+            const origin = location.origin && location.origin !== "null"
+                ? location.origin
+                : (location.protocol + "//" + location.host);
+            const path = urlForEntry(entryPath);
+            if (format === "webdav" && WEBDAV_PATH) {
+                return origin + "/" + WEBDAV_PATH + path;
+            }
+            return origin + path;
+        }
+
+        function copyTextToClipboard(text) {
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return legacyCopyText(text); });
+                }
+            } catch (e) {}
+            return Promise.resolve(legacyCopyText(text));
+        }
+
+        function legacyCopyText(text) {
+            try {
+                const ta = document.createElement("textarea");
+                ta.value = text;
+                ta.setAttribute("readonly", "");
+                ta.style.position = "fixed";
+                ta.style.top = "-1000px";
+                ta.style.opacity = "0";
+                document.body.appendChild(ta);
+                ta.select();
+                const ok = document.execCommand("copy");
+                ta.remove();
+                return ok;
+            } catch (e) {
+                return false;
+            }
+        }
+
+        function copyEntryUrl(entryPath, format) {
+            const url = absoluteEntryUrl(entryPath, format);
+            const label = format === "webdav" ? "WebDAV URL" : "HTTP GET URL";
+            copyTextToClipboard(url).then(function (ok) {
+                if (ok) toast("Copied " + label + ": " + url, "ok");
+                else toast("Could not copy URL: " + url, "error");
+            });
+        }
+
+        let urlMenuEl = null;
+        function closeUrlMenu() {
+            if (urlMenuEl) {
+                urlMenuEl.remove();
+                urlMenuEl = null;
+            }
+        }
+        function openUrlMenu(anchor, entryPath) {
+            closeUrlMenu();
+            const menu = document.createElement("div");
+            menu.className = "url-menu";
+            menu.setAttribute("role", "menu");
+            const options = [
+                { format: "http", label: "HTTP GET URL", note: "Direct download (default)" },
+                { format: "webdav", label: "WebDAV URL", note: "Full URL including protocol" }
+            ];
+            options.forEach(function (opt) {
+                const item = document.createElement("button");
+                item.type = "button";
+                item.setAttribute("role", "menuitem");
+                item.setAttribute("data-url-format", opt.format);
+                const title = document.createElement("span");
+                title.textContent = opt.label;
+                const note = document.createElement("span");
+                note.className = "url-menu-note";
+                note.textContent = opt.note;
+                item.appendChild(title);
+                item.appendChild(note);
+                item.addEventListener("click", function (ev) {
+                    ev.stopPropagation();
+                    closeUrlMenu();
+                    copyEntryUrl(entryPath, opt.format);
+                });
+                menu.appendChild(item);
+            });
+            document.body.appendChild(menu);
+            const rect = anchor.getBoundingClientRect();
+            const menuWidth = menu.offsetWidth || 208;
+            const menuHeight = menu.offsetHeight || 84;
+            let left = Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 8);
+            left = Math.max(8, left);
+            let top = rect.bottom + 4;
+            if (top + menuHeight > window.innerHeight - 8) {
+                top = Math.max(8, rect.top - menuHeight - 4);
+            }
+            menu.style.left = left + "px";
+            menu.style.top = top + "px";
+            urlMenuEl = menu;
+        }
+        document.addEventListener("click", function (e) {
+            if (urlMenuEl && !(e.target && urlMenuEl.contains(e.target))) closeUrlMenu();
+        });
+        document.addEventListener("keydown", function (e) {
+            if (e.key === "Escape") closeUrlMenu();
+        });
 
         // Download a file without navigating the panel away: a synthetic anchor with the
         // download attribute. The panel never does a static navigation — the only URL state
@@ -1474,14 +1587,19 @@ function buildShellHtml(relativePath: string): string {
                     ? '<button type="button" class="row-action" data-preview="' + esc(entryPath) + '" data-preview-size="' + (f.size || 0) + '" title="' + (kind === "text" ? "Preview / Edit" : "Preview") + '">Preview</button>' : "";
                 const downloadBtn = f.file
                     ? '<button type="button" class="row-action row-action-download" data-download="' + esc(entryPath) + '" title="Download">Download</button>' : "";
+                const urlBtn = f.file
+                    ? '<span class="url-split">' +
+                        '<button type="button" class="row-action row-action-url" data-copy-url="' + esc(entryPath) + '" title="Copy HTTP GET URL">URL</button>' +
+                        '<button type="button" class="row-action row-action-url url-caret" data-url-menu="' + esc(entryPath) + '" aria-label="Choose URL format" title="Choose URL format">&#9662;</button>' +
+                      '</span>' : "";
                 const renameBtn = '<button type="button" class="row-action" data-rename="' + esc(entryPath) + '" title="Rename">Rename</button>';
                 const copyBtn = '<button type="button" class="row-action" data-copy="' + esc(entryPath) + '" data-copy-file="' + (f.file ? "1" : "0") + '" title="Copy">Copy</button>';
                 const deleteBtn = '<button type="button" class="row-action row-action-danger" data-delete="' + esc(entryPath) + '" data-delete-file="' + (f.file ? "1" : "0") + '" title="Delete (Shift+click deletes immediately)">Delete</button>';
-                // Fixed five slots in every row (ZIP occupies the Download slot for folders);
+                // Fixed six slots in every row (ZIP occupies the Download slot for folders);
                 // editing lives inside Preview for text files, so there is no separate Edit button.
                 // an absent action renders an empty slot so all rows align on the same grid.
                 const slot = function (content) { return content || '<span class="action-slot" aria-hidden="true"></span>'; };
-                const actions = slot(f.file ? downloadBtn : zipCell) + slot(previewBtn) + slot(renameBtn) + slot(copyBtn) + slot(deleteBtn);
+                const actions = slot(f.file ? downloadBtn : zipCell) + slot(urlBtn) + slot(previewBtn) + slot(renameBtn) + slot(copyBtn) + slot(deleteBtn);
                 function fmtSize(n) {
                     if (n == null) return "—";
                     if (n < 1024) return n + " B";
@@ -2203,6 +2321,15 @@ function buildShellHtml(relativePath: string): string {
             const closest = function (sel) { return e.target && e.target.closest ? e.target.closest(sel) : null; };
             const dl = closest("[data-download]");
             if (dl) { downloadEntryFile(dl.getAttribute("data-download")); return; }
+            const urlCopy = closest("[data-copy-url]");
+            if (urlCopy) { copyEntryUrl(urlCopy.getAttribute("data-copy-url"), "http"); return; }
+            const urlMenu = closest("[data-url-menu]");
+            if (urlMenu) {
+                e.preventDefault();
+                e.stopPropagation();
+                openUrlMenu(urlMenu, urlMenu.getAttribute("data-url-menu"));
+                return;
+            }
             const del = closest("[data-delete]");
             if (del) {
                 const p = del.getAttribute("data-delete");
